@@ -3571,6 +3571,12 @@ def estate_check(data):
                 f"{name}: repo must be in buchochelliq-labs")
         require(ESTATE_VERSION.match(package["version"]) is not None, f"{name}: unsupported version")
         require(package["tag"] == f"v{package['version']}", f"{name}: tag must be v<version>")
+        if package["kind"] == "vsix":
+            # Without a listing to read back, a published release could never be confirmed:
+            # refuse here, before any tag or dispatch, not after publishing.
+            require(isinstance(package.get("open_vsx"), str)
+                    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", package["open_vsx"]) is not None,
+                    f"{name}: a vsix package needs 'open_vsx' (publisher/name) to verify its release")
         pins = package.get("pins")
         if pins is not None:
             ESTATE_KIND[package["kind"]].check_pins(name, pins)
@@ -3836,7 +3842,12 @@ def _step_block(lines):
     """(first, end, indent) of the release-mode step's `run: |` body in a workflow's lines."""
     at = next((i for i, line in enumerate(lines) if line.strip().endswith(ESTATE_STEP_NAME)), None)
     require(at is not None, "no release-mode step")
-    run_at = next((i for i in range(at + 1, len(lines)) if lines[i].strip() == "run: |"), None)
+    # The step ends where the next line at its own indent or less starts (the next step,
+    # job or key): the run block must be the named step's own, never a later step's.
+    step_indent = len(lines[at]) - len(lines[at].lstrip())
+    step_end = next((i for i in range(at + 1, len(lines))
+                     if lines[i].strip() and len(lines[i]) - len(lines[i].lstrip()) <= step_indent), len(lines))
+    run_at = next((i for i in range(at + 1, step_end) if lines[i].strip() == "run: |"), None)
     require(run_at is not None and run_at + 1 < len(lines), "release-mode step has no run block")
     indent = len(lines[run_at + 1]) - len(lines[run_at + 1].lstrip())
     end = run_at + 1

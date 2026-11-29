@@ -313,6 +313,14 @@ class EstateManifest(unittest.TestCase):
         # intentumdiff-release's release.json as it shipped 0.0.3b2.
         o.estate_load(FIXTURE)
 
+    def test_a_vsix_package_must_name_its_open_vsx_listing(self):
+        # Otherwise a release would tag and publish, then never confirm and stop the estate.
+        for listing in (None, "", "no-slash", "../x"):
+            data = {"release": "x", "packages": [vscode_package(open_vsx=listing)]}
+            with self.assertRaisesRegex(o.EstateError, "open_vsx"):
+                o.estate_check(data)
+        o.estate_check({"release": "x", "packages": [vscode_package()]})
+
     def test_rejects_a_tag_that_is_not_the_version(self):
         data = {"release": "x", "packages": [package(tag="v9.9.9")]}
         with self.assertRaisesRegex(o.EstateError, "tag must be"):
@@ -552,6 +560,21 @@ class EstateCommands(unittest.TestCase):
         status, out, _ = self.main("estate", "step", "--workflow", str(workflow))
         self.assertIn("already rab's", out)
         self.assertEqual(workflow.read_text(), written)
+
+    def test_step_never_takes_another_steps_run_block(self):
+        # The named step uses an action (no run block); the next step's commands must
+        # not be mistaken for it, read back, or overwritten.
+        workflow = self.base / "publish.yml"
+        original = ("# intentumdiff-release-contract: 1\njobs:\n  mode:\n    steps:\n"
+                    "      - name: Read the tag's Release-Orchestrator marker\n        uses: some/action@v1\n"
+                    "      - name: Publish\n        run: |\n          npx vsce publish\n")
+        workflow.write_text(original)
+        with self.assertRaisesRegex(o.EstateError, "no run block"):
+            o.estate_workflow_step(original)
+        status, _, err = self.main("estate", "step", "--workflow", str(workflow))
+        self.assertEqual(status, 1)
+        self.assertIn("no run block", err)
+        self.assertEqual(workflow.read_text(), original)
 
     def test_step_refuses_a_workflow_without_a_place_for_it(self):
         workflow = self.base / "publish.yml"
