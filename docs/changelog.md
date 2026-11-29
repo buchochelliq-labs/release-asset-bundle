@@ -43,6 +43,26 @@ want, run `install`, and open a PR. From release-kit 1.x, see
 
 ## Changelog
 
+### v2.3.0
+
+**`estate` releases packages of several repositories from one manifest.**
+`release.py estate check|pin|plan|release|repositories` is IntentumDiff's
+release orchestrator, moved here from `intentumdiff-release`'s
+`orchestrate.py` so the release logic lives in one place (#33). It reads a
+JSON manifest (`release.json`, `--manifest`) of packages in order, each pinned
+to a release-branch CI run: `pypi-wheels` pins four platform wheels checked
+against GitHub's digest and the run's own evidence; `vsix` pins the VSIX and
+the same run's release media, whose images must match their manifest.
+`release` tags each package (annotated, ending `Release-Orchestrator: <run
+URL>`), dispatches its own `publish.yml` with every pin as an input, waits,
+and checks PyPI or Open VSX serves the pinned bytes. Behaviour is unchanged
+from the orchestrator that shipped intentumdiff-python 0.0.3b2. rab now ships
+the release-mode step package workflows embed
+(`.github/rab/estate/release_mode_step.sh`); `plan` and `release` refuse a
+package whose copy differs, and `estate step --workflow FILE` writes it. The
+commands read the token every rab command reads (`GH_TOKEN`, else `gh auth
+token`) and need no PyYAML. See [Estate releases](estate.md).
+
 ### v2.2.0
 
 **`pin` writes `ci-artifact` pins from a CI run.** `release.py pin --run ID`

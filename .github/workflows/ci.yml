@@ -38,3 +38,4 @@ jobs:
           actionlint .github/workflows/*.yml
           python3 tests/extract_scripts.py lint-scripts
           shellcheck -S warning lint-scripts/*.sh
+          shellcheck -S warning -s bash estate/release_mode_step.sh   # embedded verbatim, so no shebang

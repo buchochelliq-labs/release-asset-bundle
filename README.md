@@ -40,6 +40,11 @@ packages:
 See the [reference](https://buchochelliq-labs.github.io/release-asset-bundle/configuration/)
 for tags, paths, artifacts and their tests.
 
+Releasing packages that live in several repositories from one place, in
+order, from pinned CI artifacts? See
+[Estate releases](https://buchochelliq-labs.github.io/release-asset-bundle/estate/)
+(`release.py estate`).
+
 ## Install
 
 Each repository uses an installed copy under `.github/rab/`: pinned and
