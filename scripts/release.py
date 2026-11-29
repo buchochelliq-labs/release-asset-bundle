@@ -88,6 +88,24 @@ Commands (installing):
     vendored    the installed copy is unmodified (run it in CI): it changes
                 only by installing again.
 
+Commands (estate: packages of several repositories, from release.json):
+    estate check | repositories
+                validate the manifest; list its repositories (for an App token).
+    estate pin NAME --run ID
+                pin NAME to a passed release-branch CI run: its exact
+                artifacts, checked against GitHub's digest and the run's own
+                evidence. --dry-run.
+    estate plan what a release would do, read-only.
+    estate release --orchestrator-run URL
+                per pinned package, in order: tag it (annotated, ending
+                Release-Orchestrator: URL), dispatch its publish.yml with
+                every pin as an input, wait, and check its registry.
+                --package, --dry-run.
+    estate step print the release-mode step a package's publish.yml embeds;
+                --workflow FILE writes it into that workflow.
+                Every estate command but step takes --manifest (default
+                release.json at the repository root).
+
 Registries: github (GitHub Releases), crates.io, pypi, npm, vscode (Visual
 Studio Marketplace, and Open VSX with `open-vsx: true`). Artifact kinds:
 rust-binary, python, maturin, vsix, ci-artifact and command. Requires Python 3.11+, git and PyYAML (for rab.yml); `tag`
@@ -125,7 +143,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 CONFIG = "rab.yml"
 # release-kit 1.x's name for it: still read, with a warning, until rab 3.0.0.
 OLD_CONFIG = "release-kit.yml"
@@ -2935,6 +2953,8 @@ def kit_files(kit=KIT):
         files[f"{VENDOR}/{action.parent.name}/action.yml"] = action
     for lock in sorted(kit.glob("*/requirements.txt")):  # what an action installs, hashes pinned
         files[f"{VENDOR}/{lock.parent.name}/requirements.txt"] = lock
+    # The release-mode step that `estate` checks packages embed, and `estate step` writes.
+    files[f"{VENDOR}/estate/release_mode_step.sh"] = kit / "estate" / "release_mode_step.sh"
     return files
 
 
@@ -3383,6 +3403,718 @@ def status_lines(read=None, status=published_on, remote="origin", channel_status
     return lines
 
 
+# ---------------------------------------------------------------------------
+# Estate releases: several repositories, released from one manifest
+#
+# `release.py estate ...` releases packages that live in other repositories,
+# in order, from a JSON manifest (release.json) that lists them and holds their
+# *pins*: the release-branch CI run, source commit and exact artifact bytes each
+# one ships. Nothing is rebuilt. Each package's own publish.yml still publishes
+# (Trusted Publishing and Marketplace tokens stay in that repository); `estate
+# release` creates its tag and dispatches that workflow with every pin as an
+# input.
+#
+# An orchestrated release is told apart from a repo release (a maintainer
+# pushing a tag in the package's repository, which keeps working) by the tag:
+# the orchestrator creates an *annotated* tag whose message ends in
+# `Release-Orchestrator: <run URL>`. A package's publish.yml only reads that
+# marker, in the shell step estate/release_mode_step.sh, which it must embed
+# verbatim (`estate plan` and `estate release` check; `estate step` writes it).
+# Ported from buchochelliq-labs/intentumdiff-release's orchestrate.py, which
+# shipped intentumdiff-python 0.0.3b2; its behaviour is unchanged.
+
+ESTATE_MANIFEST = "release.json"
+ESTATE_STEP = KIT / "estate" / "release_mode_step.sh"
+ESTATE_CONTRACT = "intentumdiff-release-contract: 1"
+ESTATE_STEP_NAME = "name: Read the tag's Release-Orchestrator marker"
+ESTATE_ORCHESTRATOR = "buchochelliq-labs/intentumdiff-release"
+ESTATE_ORCHESTRATOR_RUN = re.compile(
+    r"^https://github\.com/" + re.escape(ESTATE_ORCHESTRATOR) + r"/actions/runs/[0-9]+(?:/attempts/[0-9]+)?$")
+ESTATE_TRAILER = re.compile(r"^Release-Orchestrator:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+ESTATE_VERSION = re.compile(r"^(\d+\.\d+\.\d+)(?:(?:a|b|rc)\d+)?$")
+
+
+class EstateError(RuntimeError):
+    """Refuse: something does not match what was reviewed."""
+
+
+class EstateNotFound(EstateError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise EstateError(message)
+
+
+class EstateGitHub:
+    """The GitHub REST API with JSON in and out, with the token every rab command
+    reads (GH_TOKEN or GITHUB_TOKEN, else `gh auth token`). Tests replace it with
+    a fake of the same shape."""
+
+    def __init__(self):
+        self._token = None
+
+    def token(self):
+        if self._token is None:
+            self._token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or gh_token()
+            if not self._token:
+                raise EstateError("estate needs a GitHub token in GH_TOKEN (in Actions, the release App's); "
+                                  "at a terminal, `gh auth login` gives one")
+        return self._token
+
+    def _request(self, method, path, body=None, accept="application/vnd.github+json", follow=True):
+        headers = {"User-Agent": USER_AGENT, "Accept": accept, "Authorization": f"Bearer {self.token()}",
+                   "X-GitHub-Api-Version": "2022-11-28"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        request = Request(f"https://api.github.com/{path}", data=data, method=method, headers=headers)
+        opener = build_opener() if follow else build_opener(_NoRedirect)
+        try:
+            with opener.open(request, timeout=120) as response:
+                return response.status, dict(response.headers), response.read()
+        except HTTPError as error:
+            return error.code, dict(error.headers or {}), error.read()
+        except URLError as error:
+            raise EstateError(f"GitHub API {method} {path}: {error.reason}") from None
+
+    @staticmethod
+    def _refuse(method, path, status, body):
+        if status == 404:
+            raise EstateNotFound(f"GitHub API {method} {path}: HTTP 404")
+        try:
+            message = json.loads(body).get("message") or ""
+        except (ValueError, AttributeError):
+            message = body[:200].decode(errors="replace")
+        raise EstateError(f"GitHub API {method} {path}: HTTP {status} {message}".rstrip())
+
+    def get(self, path):
+        status, _, body = self._request("GET", path)
+        if status != 200:
+            self._refuse("GET", path, status, body)
+        return json.loads(body or b"{}")
+
+    def post(self, path, body):
+        status, _, out = self._request("POST", path, body)
+        if not 200 <= status < 300:
+            self._refuse("POST", path, status, out)
+        return json.loads(out) if out.strip() else {}
+
+    def download(self, path):
+        """An artifact's archive: the API answers with a signed URL, fetched without the token."""
+        status, headers, body = self._request("GET", path, follow=False)
+        location = {k.lower(): v for k, v in headers.items()}.get("location")
+        if status in (301, 302, 303, 307, 308) and location:
+            return download(location)
+        if status != 200:
+            self._refuse("GET", path, status, body)
+        return body
+
+    def raw(self, path):
+        status, _, body = self._request("GET", path, accept="application/vnd.github.raw")
+        if status != 200:
+            self._refuse("GET", path, status, body)
+        return body
+
+
+def estate_http_json(url):
+    """GET a public JSON document; None on 404."""
+    request = Request(url, headers={"Accept": "application/json", "User-Agent": USER_AGENT})
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+
+
+# The manifest
+
+
+def estate_load(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    estate_check(data)
+    return data
+
+
+def estate_save(data, path):
+    estate_check(data)
+    Path(path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def rc_branch(package):
+    if package.get("rc_branch"):
+        return package["rc_branch"]
+    match = ESTATE_VERSION.match(package["version"])
+    require(match is not None, f"{package['name']}: unsupported version {package['version']!r}")
+    return f"release/v{match.group(1)}-rc"
+
+
+def estate_check(data):
+    require(isinstance(data.get("release"), str) and data["release"], "release.json: 'release' missing")
+    packages = data.get("packages")
+    require(isinstance(packages, list) and packages, "release.json: no packages")
+    seen = set()
+    for package in packages:
+        name = package.get("name")
+        require(isinstance(name, str) and name and name not in seen, f"release.json: bad or duplicate name {name!r}")
+        seen.add(name)
+        for key in ("repo", "kind", "version", "tag", "branch", "workflow"):
+            require(isinstance(package.get(key), str) and package[key], f"{name}: '{key}' missing")
+        require(package["kind"] in ESTATE_KIND, f"{name}: kind must be one of {tuple(ESTATE_KIND)}")
+        require(re.fullmatch(r"buchochelliq-labs/[A-Za-z0-9._-]+", package["repo"]) is not None,
+                f"{name}: repo must be in buchochelliq-labs")
+        require(ESTATE_VERSION.match(package["version"]) is not None, f"{name}: unsupported version")
+        require(package["tag"] == f"v{package['version']}", f"{name}: tag must be v<version>")
+        pins = package.get("pins")
+        if pins is not None:
+            ESTATE_KIND[package["kind"]].check_pins(name, pins)
+
+
+# Checks every package kind makes
+
+
+def successful_run(gh, package, run_id, workflow_name):
+    repo = package["repo"]
+    run = gh.get(f"repos/{repo}/actions/runs/{run_id}")
+    require(run.get("name") == workflow_name,
+            f"{package['name']}: run {run_id} is {run.get('name')!r}, not {workflow_name!r}")
+    require(run.get("event") == "push", f"{package['name']}: run {run_id} was not a push to the release branch")
+    branch = rc_branch(package)
+    require(run.get("head_branch") == branch,
+            f"{package['name']}: run {run_id} tested {run.get('head_branch')!r}, not {branch}")
+    require(run.get("status") == "completed" and run.get("conclusion") == "success",
+            f"{package['name']}: run {run_id} did not succeed ({run.get('status')}/{run.get('conclusion')})")
+    jobs = gh.get(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
+    failed = [j.get("name") for j in jobs if j.get("conclusion") not in ("success", "skipped")]
+    require(jobs and not failed, f"{package['name']}: run {run_id} has jobs that did not pass: {failed}")
+    return run
+
+
+def estate_run_artifacts(gh, repo, run_id):
+    return gh.get(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
+
+
+def one_artifact(artifacts, name, where):
+    found = [a for a in artifacts if a.get("name") == name]
+    require(len(found) == 1, f"{where}: expected exactly one artifact {name!r}, found {len(found)}")
+    require(found[0].get("expired") is False, f"{where}: artifact {name!r} has expired")
+    return found[0]
+
+
+def fetch_archive(gh, repo, artifact):
+    blob = gh.download(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip")
+    recorded = artifact.get("digest") or ""
+    if recorded.startswith("sha256:"):
+        require(hashlib.sha256(blob).hexdigest() == recorded.split(":", 1)[1],
+                f"artifact {artifact['id']}: archive bytes differ from GitHub's recorded digest")
+    archive = zipfile.ZipFile(io.BytesIO(blob))
+    for name in archive.namelist():
+        parts = PurePosixPath(name).parts
+        require(not name.startswith("/") and ".." not in parts, f"artifact {artifact['id']}: unsafe path {name!r}")
+    return archive
+
+
+def artifact_alive(gh, repo, artifact_id, run_id, source, name_pattern):
+    art = gh.get(f"repos/{repo}/actions/artifacts/{artifact_id}")
+    require(re.fullmatch(name_pattern, art.get("name", "")) is not None,
+            f"artifact {artifact_id}: unexpected name {art.get('name')!r}")
+    require(art.get("expired") is False, f"artifact {artifact_id} has expired: pin a newer run")
+    origin = art.get("workflow_run") or {}
+    require(origin.get("id") == run_id and origin.get("head_sha") == source,
+            f"artifact {artifact_id} is not from run {run_id} at {source[:12]}")
+
+
+# Package kinds
+
+
+class PypiWheels:
+    """intentumdiff-python: four platform wheels from one release-branch `CI` run."""
+
+    workflow_name = "CI"
+    platforms = {
+        "ubuntu-latest": r"manylinux[^/]*_x86_64",
+        "macos-latest": r"macosx_",
+        "windows-latest": r"win_amd64",
+        "windows-11-arm": r"win_arm64",
+    }
+    required_inputs = ("candidate_run_id", "candidate_source_sha", "candidate_core_sha", "candidate_wheels_json")
+
+    @classmethod
+    def check_pins(cls, name, pins):
+        require(isinstance(pins.get("run_id"), int), f"{name}: pins.run_id must be an integer")
+        require(HEX40.match(str(pins.get("source_sha"))) is not None, f"{name}: pins.source_sha must be 40 hex")
+        require(HEX40.match(str(pins.get("core_sha"))) is not None, f"{name}: pins.core_sha must be 40 hex")
+        wheels = pins.get("wheels")
+        require(isinstance(wheels, dict) and set(wheels) == set(cls.platforms),
+                f"{name}: pins.wheels must cover {sorted(cls.platforms)}")
+        for platform, spec in wheels.items():
+            require(isinstance(spec.get("id"), int) and HEX64.match(str(spec.get("sha256"))) is not None,
+                    f"{name}: pins.wheels.{platform} needs an integer id and a 64-hex sha256")
+
+    @classmethod
+    def pin(cls, gh, package, run_id):
+        repo, version = package["repo"], package["version"]
+        run = successful_run(gh, package, run_id, cls.workflow_name)
+        source = run["head_sha"]
+        attempt = int(run.get("run_attempt") or 0)
+        require(attempt > 0, f"run {run_id}: no run attempt")
+        artifacts = estate_run_artifacts(gh, repo, run_id)
+        wheels, cores, notes = {}, set(), []
+        dist = re.sub(r"[-.]+", "_", package.get("distribution", package["name"])).lower()
+        for platform, tag_pattern in cls.platforms.items():
+            artifact = one_artifact(artifacts, f"candidate-evidence-{platform}-{attempt}", f"{package['name']} {platform}")
+            archive = fetch_archive(gh, repo, artifact)
+            names = archive.namelist()
+            found = [n for n in names if n.startswith("dist/") and n.endswith(".whl")]
+            require(len(found) == 1, f"{platform}: expected one wheel in the evidence, found {found}")
+            wheel = found[0]
+            require(PurePosixPath(wheel).name.startswith(f"{dist}-{version}-"), f"{platform}: {wheel} is not {dist} {version}")
+            require(re.search(tag_pattern, wheel) is not None, f"{platform}: {wheel} is not a {platform} wheel")
+            wheel_sha = hashlib.sha256(archive.read(wheel)).hexdigest()
+
+            def text(member):
+                require(member in names, f"{platform}: evidence lacks {member}")
+                return archive.read(member).decode().strip()
+
+            require(f"{wheel_sha}  {wheel}" in text("evidence/wheels.sha256").splitlines(),
+                    f"{platform}: the wheel's SHA-256 is not the one its own evidence recorded")
+            require(text("evidence/python-tested-commit.txt") == source, f"{platform}: evidence tested another commit")
+            require(text("evidence/wheel-build-profile.txt") == "release", f"{platform}: not a release-profile wheel")
+            cores.add(text("evidence/core-commit.txt"))
+            wheels[platform] = {"id": int(artifact["id"]), "sha256": wheel_sha}
+            notes.append(f"{platform}: artifact {artifact['id']} {PurePosixPath(wheel).name} sha256 {wheel_sha[:12]}")
+        require(len(cores) == 1, f"platforms were built from different core commits: {sorted(cores)}")
+        core = cores.pop()
+        require(HEX40.match(core) is not None, f"core commit {core!r} is not 40 hex")
+        pins = {"run_id": run_id, "source_sha": source, "core_sha": core, "wheels": wheels}
+        cls.check_pins(package["name"], pins)
+        return pins, [f"run {run_id} ({run.get('head_branch')} at {source[:12]}, core {core[:12]})", *notes]
+
+    @classmethod
+    def verify_alive(cls, gh, package):
+        pins = package["pins"]
+        for platform, spec in pins["wheels"].items():
+            artifact_alive(gh, package["repo"], spec["id"], pins["run_id"], pins["source_sha"],
+                           rf"candidate-evidence-{re.escape(platform)}-[0-9]+")
+
+    @classmethod
+    def inputs(cls, package):
+        pins = package["pins"]
+        return {
+            "candidate_run_id": str(pins["run_id"]),
+            "candidate_source_sha": pins["source_sha"],
+            "candidate_core_sha": pins["core_sha"],
+            "candidate_wheels_json": json.dumps(pins["wheels"], separators=(",", ":"), sort_keys=True),
+        }
+
+    @classmethod
+    def published(cls, package, fetch=estate_http_json):
+        """True: this version is on PyPI with exactly the pinned wheels. None: not yet."""
+        name = package.get("distribution", package["name"])
+        document = fetch(f"https://pypi.org/pypi/{quote(name)}/{quote(package['version'])}/json")
+        if document is None:
+            return None
+        served = {u["digests"]["sha256"] for u in document.get("urls", []) if u.get("packagetype") == "bdist_wheel"}
+        pinned = {spec["sha256"] for spec in package["pins"]["wheels"].values()}
+        if not served:
+            return None
+        require(served == pinned, f"{name} {package['version']} is on PyPI with different wheels than pinned")
+        return True
+
+
+class Vsix:
+    """intentumdiff-vscode: the one VSIX that installed-runtime acceptance reviewed,
+    and the release media captured from it in the same run."""
+
+    workflow_name = "Packaged extension real-runtime acceptance"
+    artifact_name = "rc-candidate-vsix"
+    media_name = "rc-release-media"
+    required_inputs = ("candidate_run_id", "candidate_artifact_id", "candidate_sha256", "candidate_source_sha",
+                       "candidate_media_artifact_id", "candidate_media_sha256")
+
+    @classmethod
+    def check_pins(cls, name, pins):
+        require(isinstance(pins.get("run_id"), int), f"{name}: pins.run_id must be an integer")
+        require(isinstance(pins.get("artifact_id"), int), f"{name}: pins.artifact_id must be an integer")
+        require(HEX64.match(str(pins.get("sha256"))) is not None, f"{name}: pins.sha256 must be 64 hex")
+        require(HEX40.match(str(pins.get("source_sha"))) is not None, f"{name}: pins.source_sha must be 40 hex")
+        require(isinstance(pins.get("media_artifact_id"), int), f"{name}: pins.media_artifact_id must be an integer")
+        require(HEX64.match(str(pins.get("media_sha256"))) is not None, f"{name}: pins.media_sha256 must be 64 hex")
+
+    @classmethod
+    def media(cls, gh, package, artifacts, run, vsix_sha256):
+        """The run's rc-release-media: built by build_release_media.py from this candidate's captures."""
+        artifact = one_artifact(artifacts, cls.media_name, package["name"])
+        archive = fetch_archive(gh, package["repo"], artifact)
+        require("manifest.json" in archive.namelist(), f"{package['name']}: release media has no manifest.json")
+        manifest = json.loads(archive.read("manifest.json"))
+        require(manifest.get("schema_version") == 2 and manifest.get("status") == "captured"
+                and manifest.get("generated_by") == "scripts/build_release_media.py",
+                f"{package['name']}: release media was not built by build_release_media.py")
+        require(manifest.get("extension_version") == package["version"],
+                f"{package['name']}: release media is for another version")
+        require(manifest.get("commit") == run["head_sha"], f"{package['name']}: release media is for another commit")
+        require(manifest.get("vsix_sha256") == vsix_sha256,
+                f"{package['name']}: release media was captured from another VSIX")
+        require(manifest.get("workflow_run") == run["id"], f"{package['name']}: release media is from another run")
+        for entry in manifest.get("screenshots") or []:
+            name = entry.get("screenshot_path", "")
+            require(name in archive.namelist() and hashlib.sha256(archive.read(name)).hexdigest() == entry.get("sha256"),
+                    f"{package['name']}: release media {name!r} differs from its manifest")
+        require(manifest.get("screenshots"), f"{package['name']}: release media has no screenshots")
+        media_sha = (artifact.get("digest") or "").split(":", 1)[-1]
+        require(HEX64.match(media_sha) is not None, f"{package['name']}: GitHub records no digest for the release media")
+        where = f"https://github.com/{package['repo']}/actions/runs/{run['id']}/artifacts/{artifact['id']}"
+        return ({"media_artifact_id": int(artifact["id"]), "media_sha256": media_sha},
+                f"release media: artifact {artifact['id']}, {len(manifest['screenshots'])} surfaces, sha256 "
+                f"{media_sha[:12]}. Pinning approves them: look at every image ({where}) before merging the pin")
+
+    @classmethod
+    def pin(cls, gh, package, run_id):
+        repo, version = package["repo"], package["version"]
+        run = successful_run(gh, package, run_id, cls.workflow_name)
+        artifacts = estate_run_artifacts(gh, repo, run_id)
+        artifact = one_artifact(artifacts, cls.artifact_name, package["name"])
+        archive = fetch_archive(gh, repo, artifact)
+        found = [n for n in archive.namelist() if n.endswith(".vsix")]
+        expected = f"{package.get('vsix_name', 'intentumdiff')}-{version}.vsix"
+        require(found == [expected], f"{package['name']}: expected exactly {expected}, found {found}")
+        vsix_sha = hashlib.sha256(archive.read(expected)).hexdigest()
+        media, media_note = cls.media(gh, package, artifacts, run, vsix_sha)
+        pins = {"run_id": run_id, "artifact_id": int(artifact["id"]), "sha256": vsix_sha,
+                "source_sha": run["head_sha"], **media}
+        cls.check_pins(package["name"], pins)
+        return pins, [f"run {run_id} ({run.get('head_branch')} at {run['head_sha'][:12]})",
+                      f"artifact {artifact['id']} {expected} sha256 {vsix_sha[:12]}", media_note]
+
+    @classmethod
+    def verify_alive(cls, gh, package):
+        pins = package["pins"]
+        artifact_alive(gh, package["repo"], pins["artifact_id"], pins["run_id"], pins["source_sha"],
+                       re.escape(cls.artifact_name))
+        artifact_alive(gh, package["repo"], pins["media_artifact_id"], pins["run_id"], pins["source_sha"],
+                       re.escape(cls.media_name))
+
+    @classmethod
+    def inputs(cls, package):
+        pins = package["pins"]
+        return {
+            "candidate_run_id": str(pins["run_id"]),
+            "candidate_artifact_id": str(pins["artifact_id"]),
+            "candidate_sha256": pins["sha256"],
+            "candidate_source_sha": pins["source_sha"],
+            "candidate_media_artifact_id": str(pins["media_artifact_id"]),
+            "candidate_media_sha256": pins["media_sha256"],
+        }
+
+    @classmethod
+    def published(cls, package, fetch=estate_http_json):
+        listing = package.get("open_vsx")
+        if not listing:
+            return None
+        document = fetch(f"https://open-vsx.org/api/{listing}/{quote(package['version'])}")
+        return True if document and document.get("version") == package["version"] else None
+
+
+ESTATE_KIND = {"pypi-wheels": PypiWheels, "vsix": Vsix}
+
+
+# The release-mode step a package's publish.yml embeds
+
+
+def estate_step_text():
+    return ESTATE_STEP.read_text(encoding="utf-8")
+
+
+def _step_block(lines):
+    """(first, end, indent) of the release-mode step's `run: |` body in a workflow's lines."""
+    at = next((i for i, line in enumerate(lines) if line.strip().endswith(ESTATE_STEP_NAME)), None)
+    require(at is not None, "no release-mode step")
+    run_at = next((i for i in range(at + 1, len(lines)) if lines[i].strip() == "run: |"), None)
+    require(run_at is not None and run_at + 1 < len(lines), "release-mode step has no run block")
+    indent = len(lines[run_at + 1]) - len(lines[run_at + 1].lstrip())
+    end = run_at + 1
+    while end < len(lines) and not (lines[end].strip() and not lines[end].startswith(" " * indent)):
+        end += 1
+    while end > run_at + 1 and not lines[end - 1].strip():
+        end -= 1
+    return run_at + 1, end, indent
+
+
+def estate_workflow_step(workflow):
+    """The release-mode step's shell, as a workflow embeds it (dedented `run: |` block)."""
+    lines = workflow.splitlines()
+    first, end, indent = _step_block(lines)
+    return "\n".join(line[indent:] for line in lines[first:end]) + "\n"
+
+
+def estate_embed_step(workflow):
+    """`workflow` with its release-mode step's body replaced by the canonical step."""
+    lines = workflow.splitlines(True)
+    first, end, indent = _step_block([line.rstrip("\r\n") for line in lines])
+    body = "".join((" " * indent + line) if line.strip() else "\n"
+                   for line in estate_step_text().splitlines(True))
+    rewritten = "".join(lines[:first]) + body + "".join(lines[end:])
+    require(estate_workflow_step(rewritten) == estate_step_text(), "the rewritten step does not read back")
+    return rewritten
+
+
+def release_mode_matches(gh, package, ref):
+    """The package's publish.yml must embed rab's release-mode step, verbatim.
+
+    That step reads the Release-Orchestrator line on the tag; without it the package cannot
+    tell an orchestrated release from a repo release, so its tag push would publish too.
+    """
+    try:
+        workflow = gh.raw(f"repos/{package['repo']}/contents/.github/workflows/{package['workflow']}?ref={ref}").decode()
+    except EstateNotFound:
+        raise EstateError(f"{package['name']}: {ref} has no {package['workflow']}") from None
+    require(ESTATE_CONTRACT in workflow,
+            f"{package['name']}: {package['workflow']} at {ref} does not declare {ESTATE_CONTRACT!r}; "
+            "land the release-mode step there first (release.py estate step --workflow)")
+    try:
+        step = estate_workflow_step(workflow)
+    except EstateError as error:
+        raise EstateError(f"{package['name']}: {package['workflow']} at {ref}: {error}") from None
+    require(step == estate_step_text(),
+            f"{package['name']}: the release-mode step in {package['workflow']} at {ref} differs from rab's "
+            "estate/release_mode_step.sh (rewrite it with release.py estate step --workflow)")
+
+
+# Planning and releasing
+
+
+def estate_tag_message(package, orchestrator_run):
+    return (
+        f"{package['name']} {package['version']}\n\n"
+        f"Released by the IntentumDiff release orchestrator ({ESTATE_ORCHESTRATOR}).\n"
+        f"Publishes from that run's dispatch of {package['workflow']}, not from this tag push.\n\n"
+        f"Release-Orchestrator: {orchestrator_run}\n"
+    )
+
+
+def existing_tag(gh, package):
+    """{'commit', 'orchestrator'} for an existing tag, else None."""
+    repo, tag_name = package["repo"], package["tag"]
+    try:
+        ref = gh.get(f"repos/{repo}/git/ref/tags/{tag_name}")
+    except EstateNotFound:
+        return None
+    target = ref.get("object") or {}
+    if target.get("type") == "commit":
+        return {"commit": target["sha"], "orchestrator": None}
+    require(target.get("type") == "tag", f"{tag_name}: unexpected tag target {target.get('type')!r}")
+    tag_object = gh.get(f"repos/{repo}/git/tags/{target['sha']}")
+    found = ESTATE_TRAILER.findall(tag_object.get("message", ""))
+    return {"commit": (tag_object.get("object") or {}).get("sha"), "orchestrator": found[0] if len(found) == 1 else None}
+
+
+def tree_of(gh, repo, commit):
+    return gh.get(f"repos/{repo}/git/commits/{commit}")["tree"]["sha"]
+
+
+def estate_plan_package(gh, package):
+    """Read-only: the commit to tag and every check a release would make before acting."""
+    name = package["name"]
+    pins = package.get("pins")
+    require(pins is not None, f"{name}: not pinned yet (run: release.py estate pin {name} --run <RC CI run>)")
+    kind = ESTATE_KIND[package["kind"]]
+    repo = package["repo"]
+    head = gh.get(f"repos/{repo}/commits/{package['branch']}")["sha"]
+    require(tree_of(gh, repo, head) == tree_of(gh, repo, pins["source_sha"]),
+            f"{name}: {package['branch']} ({head[:12]}) does not have the reviewed tree of {pins['source_sha'][:12]}; "
+            "merge the release PR (with a merge commit) first")
+    release_mode_matches(gh, package, head)
+    kind.verify_alive(gh, package)
+    found = existing_tag(gh, package)
+    if found is not None:
+        require(found["orchestrator"] is not None,
+                f"{name}: {package['tag']} already exists as a repo release (no Release-Orchestrator line); "
+                "it publishes from its own tag push, not from here")
+        require(tree_of(gh, repo, found["commit"]) == tree_of(gh, repo, pins["source_sha"]),
+                f"{name}: {package['tag']} exists on a commit without the reviewed tree")
+    return {"head": head, "tag": found}
+
+
+def find_dispatched_run(gh, package, orchestrator_run, since, sleep=time.sleep, attempts=20):
+    """The dispatch API may not return the run; its run name carries the orchestrator URL."""
+    path = f"repos/{package['repo']}/actions/workflows/{package['workflow']}/runs?event=workflow_dispatch&per_page=30"
+    for _ in range(attempts):
+        for run in gh.get(path).get("workflow_runs", []):
+            created = run.get("created_at", "")
+            if orchestrator_run in (run.get("display_title") or "") and created >= time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(since - 120)):
+                return run
+        sleep(15)
+    raise EstateError(f"{package['name']}: the dispatched {package['workflow']} run did not appear")
+
+
+def estate_wait_for(gh, package, run_id, minutes, sleep=time.sleep):
+    deadline = time.time() + minutes * 60
+    while True:
+        run = gh.get(f"repos/{package['repo']}/actions/runs/{run_id}")
+        if run.get("status") == "completed":
+            require(run.get("conclusion") == "success",
+                    f"{package['name']}: {package['workflow']} run {run_id} ended {run.get('conclusion')}: "
+                    f"{run.get('html_url')}")
+            return run
+        require(time.time() < deadline, f"{package['name']}: run {run_id} still {run.get('status')} after {minutes} minutes")
+        sleep(30)
+
+
+def estate_release_package(gh, package, orchestrator_run, dry_run, say, minutes=120, sleep=time.sleep,
+                           fetch=estate_http_json):
+    name = package["name"]
+    kind = ESTATE_KIND[package["kind"]]
+    if kind.published(package, fetch):
+        say(f"{name} {package['version']}: already published with the pinned bytes; skipped")
+        return
+    planned = estate_plan_package(gh, package)
+    head, found = planned["head"], planned["tag"]
+    ref = package["tag"]
+    if found is None:
+        if dry_run:
+            ref = package["branch"]
+            say(f"{name}: would tag {package['tag']} on {head[:12]}; rehearsing on {ref}")
+        else:
+            tag_object = gh.post(f"repos/{package['repo']}/git/tags", {
+                "tag": package["tag"], "message": estate_tag_message(package, orchestrator_run),
+                "object": head, "type": "commit"})
+            gh.post(f"repos/{package['repo']}/git/refs", {"ref": f"refs/tags/{package['tag']}", "sha": tag_object["sha"]})
+            say(f"{name}: tagged {package['tag']} on {head[:12]} (annotated, Release-Orchestrator)")
+    else:
+        say(f"{name}: {package['tag']} already exists from {found['orchestrator']}; dispatching again")
+    inputs = {**kind.inputs(package), "dry_run": "true" if dry_run else "false", "orchestrator_run": orchestrator_run}
+    since = time.time()
+    gh.post(f"repos/{package['repo']}/actions/workflows/{package['workflow']}/dispatches", {"ref": ref, "inputs": inputs})
+    run_id = find_dispatched_run(gh, package, orchestrator_run, since, sleep)["id"]
+    say(f"{name}: dispatched {package['workflow']} on {ref}: https://github.com/{package['repo']}/actions/runs/{run_id}")
+    estate_wait_for(gh, package, int(run_id), minutes, sleep)
+    if dry_run:
+        say(f"{name}: rehearsal passed")
+        return
+    for _ in range(30):
+        if kind.published(package, fetch):
+            say(f"{name} {package['version']}: published, and the registry serves the pinned bytes")
+            return
+        sleep(30)
+    raise EstateError(f"{name}: {package['workflow']} succeeded but the registry does not serve {package['version']} yet")
+
+
+def estate_selected(data, only):
+    if not only:
+        return data["packages"]
+    chosen = [p for p in data["packages"] if p["name"] == only]
+    require(chosen, f"no package {only!r} in release.json")
+    return chosen
+
+
+def estate_summary(lines):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("".join(f"- {line}\n" for line in lines))
+
+
+def estate(args, gh=None):
+    """`release.py estate <command>`; returns the exit status. Every line it says
+    also goes to the job summary, and a refusal ends it there."""
+    lines = []
+
+    def say(line):
+        print(line, flush=True)
+        lines.append(line)
+
+    try:
+        if args.estate == "step":
+            if not args.workflow:
+                sys.stdout.write(estate_step_text())
+                return 0
+            path = Path(args.workflow)
+            text = path.read_text(encoding="utf-8")
+            require(ESTATE_CONTRACT in text, f"{path}: declare {ESTATE_CONTRACT!r} (in a comment) and add a step "
+                    f"`- {ESTATE_STEP_NAME}` with a `run: |` block for the step to go in")
+            rewritten = estate_embed_step(text)
+            if rewritten == text:
+                say(f"{path}: the release-mode step is already rab's")
+            else:
+                path.write_text(rewritten, encoding="utf-8")
+                say(f"{path}: wrote rab's release-mode step; commit it")
+            return 0
+        manifest = Path(args.manifest) if args.manifest else root() / ESTATE_MANIFEST
+        data = estate_load(manifest)
+        if args.estate == "check":
+            say(f"{manifest.name} is valid: {data['release']}, {len(data['packages'])} package(s)")
+            return 0
+        if args.estate == "repositories":
+            print(",".join(sorted({p["repo"].split("/", 1)[1] for p in data["packages"]})))
+            return 0
+        gh = gh or EstateGitHub()
+        if args.estate == "pin":
+            package = estate_selected(data, args.name)[0]
+            pins, notes = ESTATE_KIND[package["kind"]].pin(gh, package, args.run)
+            for note in notes:
+                say(f"{package['name']}: {note}")
+            if args.dry_run:
+                say(f"dry run: {manifest.name} not changed")
+            else:
+                package["pins"] = pins
+                estate_save(data, manifest)
+                say(f"wrote {manifest.name}: commit it and merge it before releasing")
+        elif args.estate == "plan":
+            for package in data["packages"]:
+                if package.get("pins") is None:
+                    say(f"{package['name']}: not pinned; skipped by a release")
+                    continue
+                planned = estate_plan_package(gh, package)
+                state = "absent" if planned["tag"] is None else f"exists ({planned['tag']['orchestrator']})"
+                say(f"{package['name']} {package['version']}: tag {package['tag']} {state}; "
+                    f"would release {package['branch']} at {planned['head'][:12]}")
+        elif args.estate == "release":
+            require(ESTATE_ORCHESTRATOR_RUN.match(args.orchestrator_run) is not None,
+                    f"--orchestrator-run must be a run URL of {ESTATE_ORCHESTRATOR}")
+            packages = [p for p in estate_selected(data, args.package) if p.get("pins") is not None]
+            require(packages, "nothing is pinned: run release.py estate pin first")
+            say(f"{'Rehearsal' if args.dry_run else 'Release'} {data['release']}: "
+                + ", ".join(p["name"] for p in packages))
+            for package in packages:
+                estate_release_package(gh, package, args.orchestrator_run, args.dry_run, say, args.wait_minutes)
+    except (RuntimeError, ValueError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        estate_summary([*lines, f"**Refused:** {error}"])
+        return 1
+    estate_summary(lines)
+    return 0
+
+
+def estate_parser(commands):
+    """The `estate` subcommands, on main's parser."""
+    estate_cmd = commands.add_parser("estate", help="release packages of several repositories from release.json")
+    sub = estate_cmd.add_subparsers(dest="estate", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--manifest", help=f"the estate manifest (default: {ESTATE_MANIFEST} at the repository root)")
+    sub.add_parser("check", parents=[common], help="validate the manifest")
+    sub.add_parser("repositories", parents=[common], help="comma list of repository names (for the App token)")
+    sub.add_parser("plan", parents=[common], help="what a release would do, read-only")
+    pinner = sub.add_parser("pin", parents=[common], help="pin NAME to a passed release-branch CI run")
+    pinner.add_argument("name")
+    pinner.add_argument("--run", type=int, required=True)
+    pinner.add_argument("--dry-run", action="store_true")
+    releaser = sub.add_parser("release", parents=[common], help="tag and dispatch each pinned package, in order")
+    releaser.add_argument("--orchestrator-run", required=True)
+    releaser.add_argument("--package")
+    releaser.add_argument("--dry-run", action="store_true")
+    releaser.add_argument("--wait-minutes", type=int, default=120)
+    stepper = sub.add_parser("step", help="print the release-mode step, or write it into a package's workflow")
+    stepper.add_argument("--workflow", help="a publish.yml whose release-mode step to rewrite in place")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="release.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--version", action="version", version=f"rab {VERSION}")
@@ -3466,7 +4198,10 @@ def main(argv=None):
     recorder.add_argument("--dist", default="dist", help="where the build artifacts were downloaded")
     recorder.add_argument("--out", default="release-record.json")
     recorder.add_argument("--schema", action="store_true", help="print the record's JSON Schema and stop")
+    estate_parser(commands)
     args = parser.parse_args(argv)
+    if args.command == "estate":
+        return estate(args)
     try:
         if args.command == "check":
             if errors := check(files_on_disk()):

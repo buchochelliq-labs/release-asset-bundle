@@ -258,6 +258,22 @@ A copy still at release-kit 1.x's `.github/release-kit/` (with no
 `.github/rab/`) is checked there, with a warning to install again. A
 `.github/release-kit/` left next to `.github/rab/` is a problem.
 
+### `estate`
+
+```sh
+release.py estate check|repositories|plan [--manifest FILE]
+release.py estate pin NAME --run RUN_ID [--dry-run] [--manifest FILE]
+release.py estate release --orchestrator-run URL [--package NAME] [--dry-run] [--manifest FILE]
+release.py estate step [--workflow FILE]
+```
+
+Releases packages of several repositories, in order, from a JSON manifest
+(`release.json`): pins each one's release-branch CI artifacts, tags it with
+an annotated tag ending `Release-Orchestrator: URL`, dispatches its own
+`publish.yml` with every pin as an input, and checks its registry. `step`
+prints, or writes into a package's workflow, the release-mode step those
+workflows embed. See [Estate releases](estate.md).
+
 ## CI commands
 
 These take the gate's *selection*: a JSON list with one object per selected

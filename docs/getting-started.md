@@ -29,6 +29,7 @@ python3 ../release-asset-bundle/scripts/release.py install
 | `.github/rab/publish-pypi/requirements.txt` | what `publish-pypi` installs to upload (twine, pypi-attestations), every hash pinned |
 | `.github/rab/README.md` | a notice: do not edit, reinstall instead |
 | `.github/rab/manifest.json` | the kit's version and commit, and a SHA-256 checksum of every installed file |
+| `.github/rab/estate/release_mode_step.sh` | the release-mode step a package's `publish.yml` embeds, for [estate releases](estate.md) |
 | `.github/workflows/rab-build.yml` | the reusable build workflow |
 | `.github/workflows/release.yml` | the starter release workflow, **only if the repository has none** |
 

@@ -56,6 +56,7 @@ nav:
   - The workflow: workflow.md
   - Recovering a failed release: recovery.md
   - The release record: release-record.md
+  - Estate releases: estate.md
   - Registries:
       - registries/index.md
       - GitHub Releases: registries/github.md
