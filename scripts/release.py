@@ -3423,7 +3423,7 @@ def verify_site(site, directory, base_url, fetch=site_fetch, tries=10, delay=6, 
         if not local.is_file():
             raise RuntimeError(f"site {site.name}: verify names {file}, which the built directory "
                                f"{directory} does not have")
-        want[file] = sha256_file(local)
+        want[file] = digest(local)
     if not want:
         return [f"site {site.name}: nothing to verify (no `verify:` files)"]
     base = base_url.rstrip("/") + "/"
