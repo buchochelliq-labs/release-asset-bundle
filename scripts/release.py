@@ -26,7 +26,8 @@ Commands (person):
     check       rab.yml matches every manifest, names no package twice,
                 lists each package after the listed packages it depends on,
                 and declares artifacts each registry can publish; and no
-                crates.io package has what `cargo publish` would refuse.
+                crates.io package has what `cargo publish` would refuse;
+                warns when Dependabot would scan the installed copy.
                 --offline, --publish-dry-run.
     sync        rewrite rab.yml's versions from the manifests.
     pin --run ID
@@ -34,7 +35,9 @@ Commands (person):
                 CI run ID, checked as the release run will check it, and
                 rewrite its `artifact:` and `sha256:` in rab.yml.
                 --package, --dry-run.
-    status      each package: version, tag, and whether it is published.
+    status      whether the installed copy is behind rab's latest release (and
+                which of its files differ; --offline skips it), then each
+                package: version, tag, and whether it is published.
     tag         tag the release and wait for it: an annotated record tag per
                 package due (which starts nothing), then the release tag,
                 which starts the one release run. --commit, --release, --dry-run.
@@ -83,8 +86,10 @@ Commands (installing):
     install     from a rab checkout, copy the kit into the repository you
                 are in: .github/rab/ (this script and the actions) and
                 .github/workflows/rab-build.yml, with a manifest of checksums;
-                and a starter release.yml if it has none. A repository with
-                the release-kit 1.x layout is migrated to the new names.
+                and a starter release.yml if it has none; and keeps
+                Dependabot off the copy (exclude-paths in .github/dependabot.yml,
+                or a minimal one). A repository with the release-kit 1.x
+                layout is migrated to the new names.
     vendored    the installed copy is unmodified (run it in CI): it changes
                 only by installing again.
 

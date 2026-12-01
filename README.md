@@ -57,6 +57,10 @@ python3 ../release-asset-bundle/scripts/release.py install
 python3 .github/rab/scripts/release.py check
 ```
 
+`install` also keeps your Dependabot off `.github/rab/` (rab's pins are
+updated here, once), and `release.py status` says when a newer rab is out:
+see [Updating rab](https://buchochelliq-labs.github.io/release-asset-bundle/getting-started/#updating-rab).
+
 Then follow [Getting started](https://buchochelliq-labs.github.io/release-asset-bundle/getting-started/)
 to wire `release.yml` and set up each registry.
 

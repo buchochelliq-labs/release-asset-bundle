@@ -34,6 +34,7 @@ jobs:
           printf 'on:\n  workflow_call:\n    inputs:\n      ref: {type: string}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n' \
             > "$consumer/.github/workflows/ci.yml"
           python3 scripts/release.py install --into "$consumer"
+          cp templates/rab-update.yml "$consumer/.github/workflows/"   # the optional update workflow
           (cd "$consumer" && python3 .github/rab/scripts/release.py vendored && actionlint)
           actionlint .github/workflows/*.yml
           python3 tests/extract_scripts.py lint-scripts
