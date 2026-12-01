@@ -1,0 +1,10 @@
+# rab's own rab.yml: rab publishes no packages (it is installed from a
+# checkout), but its documentation site is deployed through `sites:`, by
+# .github/workflows/docs.yml with the deploy-site action. See docs/sites.md.
+sites:
+  - name: docs
+    root: site
+    build: zensical build --strict
+    verify: [index.html, sites/index.html]
+    targets:
+      - kind: github-pages

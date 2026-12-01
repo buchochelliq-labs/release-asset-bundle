@@ -65,6 +65,11 @@ environment with the least permissions it needs. Each host is one class in
 descriptor. Existing `rab.yml` files and workflows are unchanged. See
 [Sites](sites.md).
 
+rab's own documentation is now deployed this way: rab's `rab.yml` declares the
+`docs` site (no packages), and `docs.yml` builds it with `site build` and
+deploys it with `deploy-site`, which checks that Pages serves the built
+`index.html` and `sites/index.html`.
+
 ### v2.3.0
 
 **`estate` releases packages of several repositories from one manifest.**
