@@ -224,8 +224,9 @@ Run from a checkout's script (a clone of
 (or name it with `--into`). It refuses to run from an installed copy, and to
 install into the kit itself. It replaces `.github/rab/`, writes
 `.github/workflows/rab-build.yml`, writes a starter
-`.github/workflows/release.yml` only if there is none, and prints every path
-written. The version recorded is `git describe --tags --always --dirty` of
+`.github/workflows/release.yml` only if there is none (and, when `rab.yml`
+declares `indexes:`, a starter `.github/workflows/sign-index.yml` if there is
+none), and prints every path written. The version recorded is `git describe --tags --always --dirty` of
 the checkout. See [Getting started](getting-started.md#1-install-the-copy).
 
 In a repository with release-kit 1.x's layout, `install` first migrates it,
@@ -273,6 +274,23 @@ an annotated tag ending `Release-Orchestrator: URL`, dispatches its own
 `publish.yml` with every pin as an input, and checks its registry. `step`
 prints, or writes into a package's workflow, the release-mode step those
 workflows embed. See [Estate releases](estate.md).
+
+### `index`
+
+```sh
+release.py index check|status|verify [--live]|sign|due [--force]|alert|deploy [--name NAME]
+release.py index rotate --main-pub PUB [--backup-pub PUB] [--revoke-main] [--name NAME]
+release.py index cancel-stale [--run-id ID]
+```
+
+Signed indexes, from `rab.yml`'s `indexes:`: `check` verifies the key chain
+and the committed index; `sign` builds it, gives it the next serial and a new
+expiry, signs it with the key in `RAB_MINISIGN_KEY` (password in
+`RAB_MINISIGN_PASSWORD`) and verifies it; `status`, `verify` and `due` report
+on it; `rotate` writes the next key generation and how to sign it; `alert`
+keeps the expiry issue for the live index; `cancel-stale` cancels the signing
+workflow's older runs that wait for approval; `deploy` deploys the sites it
+names. See [Signed indexes](indexes.md#commands).
 
 ## CI commands
 

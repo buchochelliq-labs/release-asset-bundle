@@ -716,6 +716,7 @@ class Alert(unittest.TestCase):
         action, problem = self.alert(NOV_1 + DAY)
         self.assertEqual(action, "updated")
         self.assertIn("could not fetch", problem)
+        self.assertEqual(self.issues[-1]["title"], "Signed index plugins: it cannot be fetched")
 
     def test_a_stale_deploy_is_named(self):
         self.repo.sign(now=NOV_1 + 24 * DAY)  # committed serial 2; the site still serves 1

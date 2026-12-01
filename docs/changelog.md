@@ -14,7 +14,9 @@ rab (release-kit until 1.7.0) is tagged `vX.Y.Z`:
 the one before it (`v2.0.2` → `v2.0.3`, `v2.1.0` or `v3.0.0`), and every
 version in this changelog is tagged. A fix to a version that is merged but not
 yet tagged goes into that version (its `VERSION` and changelog entry), not a
-new one. A test checks this from v2.0.0 on.
+new one. Changes merged after a release collect under **Unreleased**, and
+`VERSION` stays at the last release; the maintainer decides when they ship and
+with which number, the next one. A test checks this from v2.0.0 on.
 
 `release.py --version` prints the version of the script (`rab 2.0.0`). An
 installed copy records where it came from in `.github/rab/manifest.json`:
@@ -42,6 +44,30 @@ want, run `install`, and open a PR. From release-kit 1.x, see
 [Migrating from release-kit 1.x](migrating-to-rab.md).
 
 ## Changelog
+
+### Unreleased
+
+**Signed indexes: `indexes:` in `rab.yml` and `release.py index` (#35).** A
+signed index (a plugin marketplace's `index.json`, say) is built, given the
+next serial (rollback protection) and a new expiry (freeze protection),
+signed with minisign and verified against a key chain of generations
+(`keys/keys-N.json`, each rotation signed by the backup key), in exactly the
+rs-rich marketplace's formats, so its clients need no change. `index
+check|status|verify` verify the chain and the index in pure Python (nothing
+to install); `index sign` takes the key and its password from
+`RAB_MINISIGN_KEY` and `RAB_MINISIGN_PASSWORD` only, keeps them out of the
+build, never prints them and refuses a key not encrypted with a password; the
+signer is an adapter, so cosign can follow. `index rotate` writes the next
+generation and how to sign it offline. A new `sign-index` action and a
+`sign-index.yml` template (installed when `rab.yml` declares an index) sign
+when due (`resign_every`, a changed build, or `warn_before`), in a protected
+environment; first `index cancel-stale` cancels older runs stuck waiting for
+approval (or says the token cannot), and on the schedule `index alert` keeps
+one issue open while the live index is within `warn_before` of expiring or
+does not verify, closing it once a fresh one is live. A `rab.yml` may now
+declare only indexes (or sites). `deploy:` names sites to deploy after
+signing, through a hook the coming `sites:` support fills in. See
+[Signed indexes](indexes.md), with the threat model.
 
 ### v2.3.0
 

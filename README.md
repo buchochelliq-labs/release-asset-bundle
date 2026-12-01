@@ -40,6 +40,11 @@ packages:
 See the [reference](https://buchochelliq-labs.github.io/release-asset-bundle/configuration/)
 for tags, paths, artifacts and their tests.
 
+Signing an index (a marketplace's `index.json`) with a serial, an expiry, a
+key chain, scheduled re-signing and expiry alerts? See
+[Signed indexes](https://buchochelliq-labs.github.io/release-asset-bundle/indexes/)
+(`indexes:` in `rab.yml`, `release.py index`).
+
 Releasing packages that live in several repositories from one place, in
 order, from pinned CI artifacts? See
 [Estate releases](https://buchochelliq-labs.github.io/release-asset-bundle/estate/)

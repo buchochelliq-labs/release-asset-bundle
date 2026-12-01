@@ -5089,7 +5089,9 @@ def alert_issue(gh, repo, index):
 def alert_text(index, state, problem, committed):
     """(title, body) of the alert issue."""
     if problem:
-        title = f"Signed index {index.name}: {problem.split(':')[0]}"
+        short = ("it cannot be fetched" if problem.startswith("could not fetch") else
+                 "it does not verify" if problem.startswith("it does not verify") else problem)
+        title = f"Signed index {index.name}: {short}"
     else:
         title = f"Signed index {index.name} expires in {human(state['left'])}"
     lines = [ALERT_MARKER.format(name=index.name), "",
