@@ -1,0 +1,46 @@
+{
+  "_comment": "GitHub REST responses for `index cancel-stale` and `index alert`, trimmed to the fields rab reads (shapes as recorded from api.github.com, 2022-11-28 API version). The story is the marketplace's of November 2026: run 101 (2 Nov) waits on the signing environment, run 102 is queued behind it, run 104 is newer than the current run 103.",
+  "run": {
+    "id": 103, "name": "Sign the index", "workflow_id": 7001, "status": "in_progress", "event": "schedule",
+    "created_at": "2026-11-30T06:17:04Z",
+    "html_url": "https://github.com/buchochelliq-labs/rs-rich-marketplace/actions/runs/103"
+  },
+  "waiting": {
+    "total_count": 1,
+    "workflow_runs": [
+      {"id": 101, "workflow_id": 7001, "status": "waiting", "event": "schedule", "created_at": "2026-11-02T06:17:11Z",
+       "html_url": "https://github.com/buchochelliq-labs/rs-rich-marketplace/actions/runs/101"}
+    ]
+  },
+  "queued": {
+    "total_count": 2,
+    "workflow_runs": [
+      {"id": 104, "workflow_id": 7001, "status": "queued", "event": "push", "created_at": "2026-11-30T06:20:40Z",
+       "html_url": "https://github.com/buchochelliq-labs/rs-rich-marketplace/actions/runs/104"},
+      {"id": 102, "workflow_id": 7001, "status": "queued", "event": "push", "created_at": "2026-11-09T10:02:55Z",
+       "html_url": "https://github.com/buchochelliq-labs/rs-rich-marketplace/actions/runs/102"}
+    ]
+  },
+  "none": {"total_count": 0, "workflow_runs": []},
+  "cancelled": {},
+  "not_accessible": {
+    "message": "Resource not accessible by integration",
+    "documentation_url": "https://docs.github.com/rest/actions/workflow-runs#cancel-a-workflow-run",
+    "status": "403"
+  },
+  "already_completed": {
+    "message": "Cannot cancel a workflow run that is completed.",
+    "documentation_url": "https://docs.github.com/rest/actions/workflow-runs#cancel-a-workflow-run",
+    "status": "409"
+  },
+  "issues": [
+    {"number": 12, "title": "Listing request: dot 0.3.0", "state": "open",
+     "body": "Please list dot 0.3.0.", "pull_request": {"url": "https://api.github.com/repos/o/r/pulls/12"}},
+    {"number": 11, "title": "Theme request", "state": "open", "body": null}
+  ],
+  "issue_created": {"number": 40, "title": "(as sent)", "state": "open",
+                    "html_url": "https://github.com/buchochelliq-labs/rs-rich-marketplace/issues/40"},
+  "issue_updated": {"number": 40, "state": "open"},
+  "issue_closed": {"number": 40, "state": "closed", "state_reason": "completed"},
+  "comment_created": {"id": 9001, "body": "(as sent)"}
+}

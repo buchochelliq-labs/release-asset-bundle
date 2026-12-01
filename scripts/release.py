@@ -4799,8 +4799,8 @@ class MinisignSigner:
 SIGNERS = {"minisign": MinisignSigner}
 
 
-def next_serial(path, index):
-    """One above the committed index's serial; 1 when there is none."""
+def next_serial(path, signature, index):
+    """One above the committed index's serial; 1 when it has never been signed."""
     if not index.serial:
         return None
     if not path.is_file():
@@ -4809,6 +4809,8 @@ def next_serial(path, index):
         old = json.loads(path.read_bytes()).get("serial")
     except (ValueError, AttributeError):
         raise ValueError(f"{index.file}: the committed index is not a JSON object") from None
+    if old is None and not signature.is_file():
+        return 1  # built, never signed
     if not isinstance(old, int) or isinstance(old, bool) or old < 1:
         raise ValueError(f"{index.file}: serial is not a positive integer")
     return old + 1
@@ -4825,7 +4827,7 @@ def index_sign(index, base, signer, now=None, runner=None):
     chain = key_chain(index, base)  # a broken chain fails before anything is built or signed
     saved = {p: p.read_bytes() if p.is_file() else None for p in (path, signature)}
     try:
-        serial = next_serial(path, index)
+        serial = next_serial(path, signature, index)
         if index.build:
             run_build(index, base, runner)
         if not path.is_file():
@@ -4892,12 +4894,18 @@ def index_rotate(index, base, main_pub, backup_pub=None, revoke_main=False):
     """Write keys-(N+1).json for a new generation, and return (path, the
     instructions for signing it). Touches no private key."""
     base = Path(base)
-    chain = key_chain(index, base)
+    numbers = [int(m[1]) for p in (base / index.keys).glob("keys-*.json") if (m := KEYS_FILE.fullmatch(p.name))]
+    newest = max(numbers, default=0)
+    if newest > 1 and not (base / index.keys / f"keys-{newest}.json.backup.minisig").is_file():
+        raise ValueError(f"{index.keys}/keys-{newest}.json already exists and is not signed yet: sign it as "
+                         "`index rotate` said, or delete it to start again")
+    try:
+        chain = key_chain(index, base)
+    except IndexProblem as error:
+        raise ValueError(f"the key chain does not verify, so no generation can follow it: {error}") from None
     current = chain[-1]
     number = current.generation + 1
     path = base / index.keys / f"keys-{number}.json"
-    if path.exists():
-        raise ValueError(f"{index.keys}/keys-{number}.json already exists")
 
     def public(text, what):
         candidate = Path(text)
