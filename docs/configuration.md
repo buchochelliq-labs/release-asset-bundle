@@ -1,8 +1,10 @@
 # `rab.yml` reference
 
 `rab.yml` sits at the repository root. It has an optional `release:`
-mapping and a required `packages:` list. `release.py check` validates all of
-it against the repository's manifests; the gate runs the same check on the
+mapping, a `packages:` list, and an optional `sites:` list of static sites to
+deploy (see [Sites](sites.md)); a file with `sites:` may leave out
+`packages:`, and then has nothing to release. `release.py check` validates all
+of it against the repository's manifests; the gate runs the same check on the
 tagged commit and refuses a release that fails it.
 
 Its release-kit 1.x name, `release-kit.yml`, is still read until rab 3.0.0,
@@ -23,6 +25,24 @@ packages:
     tag: "{name}-v{version}"
     paths: ["crates/onto-cli/**", "Cargo.lock"]
 ```
+
+## `sites:`
+
+Static sites the repository deploys (a marketplace index, documentation), each
+to one or more hosts (Cloudflare, GitHub Pages), with a host-neutral cache and
+header policy and files fetched back to verify each deploy:
+
+```yaml
+sites:
+  - name: docs
+    root: site
+    build: zensical build --strict
+    verify: [index.html]
+    targets:
+      - kind: github-pages
+```
+
+See [Sites](sites.md) for every field, the targets and the commands.
 
 ## `release:`
 
