@@ -1,6 +1,10 @@
-# Keeps the pinned actions current: each update is a PR that moves a commit
-# SHA and its version comment together. The kit's own actions (*/action.yml),
-# its build workflow and the starter template are listed, as well as CI.
+# Keeps rab's pins current, here, once: each update is a PR that moves a
+# commit SHA and its version comment together (actions), or a pinned package
+# and its hashes (publish-pypi/requirements.txt). Repositories never take these
+# updates from their own Dependabot: `release.py install` excludes the installed
+# copy (.github/rab/) from it, and they reinstall a newer rab instead
+# (`release.py status` says when one is out). tests/test_dependabot.py checks
+# that every action and hashed requirements file is listed.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -14,10 +18,23 @@ updates:
       - "/publish-pypi"
       - "/publish-npm"
       - "/publish-vscode"
+      - "/publish-homebrew"
+      - "/publish-chocolatey"
       - "/workflows"
       - "/templates"
     schedule:
       interval: weekly
     groups:
       actions:
+        patterns: ["*"]
+  # What publish-pypi installs, every hash pinned. Dependabot updates the pin in
+  # requirements.in and requirements.txt with its hashes; if a PR changes only
+  # one of them (tests/test_dependabot.py fails), compile requirements.txt again
+  # with the command in its header (see docs/getting-started.md, "Updating rab").
+  - package-ecosystem: pip
+    directory: "/publish-pypi"
+    schedule:
+      interval: weekly
+    groups:
+      publish-pypi:
         patterns: ["*"]
