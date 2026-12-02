@@ -835,6 +835,17 @@ class Kit(unittest.TestCase):
         self.assertEqual(sign["env"]["RAB_MINISIGN_KEY"], "${{ inputs.minisign-key }}")
         self.assertIn("index sign", sign["run"])
 
+    def test_an_app_s_commit_is_its_bot_user_s_with_the_id_looked_up(self):
+        import yaml
+        action = yaml.safe_load((KIT / "sign-index" / "action.yml").read_text())
+        push = next(s for s in action["runs"]["steps"] if s.get("id") == "push")["run"]
+        self.assertIn('gh api "/users/${bot}" --jq .id', push)
+        self.assertIn('COMMITTER_EMAIL="${bot_id}+${bot}@users.noreply.github.com"', push)
+        template = yaml.safe_load((KIT / "templates" / "sign-index.yml").read_text())
+        step = next(s for s in template["jobs"]["sign"]["steps"] if s.get("uses") == "./.github/rab/sign-index")
+        self.assertEqual(step["with"]["app-slug"], "${{ steps.app-token.outputs.app-slug }}")
+        self.assertNotIn("committer-email", step["with"])
+
 
 if __name__ == "__main__":
     unittest.main()

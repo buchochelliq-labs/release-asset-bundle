@@ -26,11 +26,18 @@ inputs:
   branch:
     description: The branch to push the signed index to.
     default: main
+  app-slug:
+    description: >-
+      The slug of the GitHub App whose token is push-token (the token action's
+      app-slug output). The commit is then its bot user's, `<slug>[bot]`, with
+      the noreply address GitHub gives it, `<user id>+<slug>[bot]@users.noreply.github.com`;
+      the id is read from the users API. Empty: committer-name and committer-email.
+    default: ""
   committer-name:
-    description: The commit's author and committer.
+    description: The commit's author and committer, without app-slug.
     default: github-actions[bot]
   committer-email:
-    description: Their email address.
+    description: Their email address, without app-slug.
     default: 41898282+github-actions[bot]@users.noreply.github.com
 outputs:
   serial:
@@ -78,6 +85,7 @@ runs:
         FILE: ${{ steps.sign.outputs.file }}
         SIGNATURE: ${{ steps.sign.outputs.signature }}
         INDEX: ${{ inputs.name }}
+        APP_SLUG: ${{ inputs.app-slug }}
         COMMITTER_NAME: ${{ inputs.committer-name }}
         COMMITTER_EMAIL: ${{ inputs.committer-email }}
       run: |
@@ -86,6 +94,16 @@ runs:
           echo "No push-token: the signed index is left in the workspace."
           echo "pushed=false" >> "$GITHUB_OUTPUT"
           exit 0
+        fi
+        if [ -n "$APP_SLUG" ]; then
+          # The App's bot user's id is public, read with the App's own token.
+          bot="${APP_SLUG}[bot]"
+          bot_id="$(GH_TOKEN="$PUSH_TOKEN" gh api "/users/${bot}" --jq .id)"
+          case "$bot_id" in
+            ''|*[!0-9]*) echo "::error::no user id for the App's bot user $bot"; exit 1 ;;
+          esac
+          COMMITTER_NAME="$bot"
+          COMMITTER_EMAIL="${bot_id}+${bot}@users.noreply.github.com"
         fi
         git config user.name "$COMMITTER_NAME"
         git config user.email "$COMMITTER_EMAIL"

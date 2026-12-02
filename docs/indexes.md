@@ -179,8 +179,11 @@ Set up the environment (`index-signing` in the template; rename it to match
    and write. Without a ruleset, drop the token step, give the job
    `contents: write` and pass `push-token: ${{ github.token }}`.
 
-The signer's commit changes only the index and its signature, which the
-push trigger's paths leave out, so it starts nothing.
+The commit is the App's bot user's, `<app-slug>[bot]`, with the noreply
+address GitHub gives it, `<user id>+<app-slug>[bot]@users.noreply.github.com`:
+the action reads the id from the users API with the App's token (its
+`app-slug` input). The signer's commit changes only the index and its
+signature, which the push trigger's paths leave out, so it starts nothing.
 
 ### Expiry alerts
 
