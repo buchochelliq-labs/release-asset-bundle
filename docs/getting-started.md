@@ -215,13 +215,14 @@ never pass: `vendored` refuses any edit to the copy.
 
 `install` edits `.github/dependabot.yml` (or `.github/dependabot.yaml`) line by
 line, keeping comments and the other entries, and adds Dependabot's
-`exclude-paths` to the entries of the two ecosystems that can read a file of
+`exclude-paths` to the entries of the three ecosystems that can read a file of
 the copy:
 
 | Ecosystem | Reads | `install` adds to `exclude-paths` |
 |---|---|---|
 | `github-actions` | `.github/workflows/` (so `rab-build.yml`), and the copy's `action.yml` files when a `directories` glob reaches them | `.github/rab/**`, `.github/workflows/rab-build.yml` |
 | `pip` | `publish-pypi/requirements.txt`, when a directory or glob reaches it | `.github/rab/**` |
+| `npm` | `deploy-site/package.json` and `package-lock.json` (the wrangler `deploy-site` installs), when a directory or glob reaches them | `.github/rab/**` |
 
 ```yaml
   - package-ecosystem: github-actions
@@ -259,6 +260,7 @@ A repository with no Dependabot configuration gets a minimal one, with a
 weekly entry for each such ecosystem its own files are in (`github-actions`
 for its workflows, which `release.yml` always is; `pip` for a
 `requirements*.txt`, `pyproject.toml`, `setup.py`, `setup.cfg` or `Pipfile` at
+the root; `npm` for a `package.json` at
 the root), each excluding the copy. Keep it, or edit it as your own.
 
 `check` warns (it does not fail) when the configuration would scan the copy:

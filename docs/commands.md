@@ -250,10 +250,10 @@ the checkout. See [Getting started](getting-started.md#1-install-the-copy).
 
 It also keeps Dependabot off the copy: it adds `exclude-paths` for
 `.github/rab/**` (and `.github/workflows/rab-build.yml` for
-`github-actions`) to the `github-actions` and `pip` entries of
+`github-actions`) to the `github-actions`, `pip` and `npm` entries of
 `.github/dependabot.yml`, editing only the lines it adds, or writes a minimal
-file when there is none and the repository has workflows or Python manifests
-at its root. It prints what it changed, and what it could not (an entry in
+file when there is none and the repository has workflows, Python manifests or
+a `package.json` at its root. It prints what it changed, and what it could not (an entry in
 flow style, a directory inside the copy). See
 [Updating rab](getting-started.md#dependabot-stays-off-the-copy).
 
@@ -302,6 +302,22 @@ an annotated tag ending `Release-Orchestrator: URL`, dispatches its own
 `publish.yml` with every pin as an input, and checks its registry. `step`
 prints, or writes into a package's workflow, the release-mode step those
 workflows embed. See [Estate releases](estate.md).
+
+### `site`
+
+```sh
+release.py site plan [--site S] [--target T]
+release.py site build --site S
+release.py site render --site S --target T --dir DIR
+release.py site deploy --site S --target T [--dir DIR] [--url URL] [--no-verify]
+release.py site verify --site S --target T [--dir DIR] [--url URL]
+```
+
+Deploys the static sites in `rab.yml`'s `sites:`: `plan` prints what each
+target gets (JSON, the rendered host files included), `render` writes the
+host's files into a built directory, `deploy` builds, renders, deploys and
+verifies, and `verify` fetches files back and compares their SHA-256. The
+`deploy-site` action runs them in CI. See [Sites](sites.md).
 
 ## CI commands
 

@@ -41,7 +41,7 @@ updates:
     exclude-paths: ["docs/**"]
     schedule:
       interval: daily
-  - {package-ecosystem: npm, directory: "/", schedule: {interval: weekly}}
+  - {package-ecosystem: docker, directory: "/", schedule: {interval: weekly}}
 """
 
 
@@ -66,9 +66,9 @@ class ExcludeVendored(unittest.TestCase):
         self.assertEqual(found["pip"]["exclude-paths"], ["docs/**", ".github/rab/**"])
         # Ecosystems that read nothing rab installs are left exactly as they were.
         self.assertNotIn("exclude-paths", found["cargo"])
-        self.assertNotIn("exclude-paths", found["npm"])
+        self.assertNotIn("exclude-paths", found["docker"])
         for kept in ["# Our dependencies. Reviewed weekly.", "# Rust crates", '"github-actions"   # workflows',
-                     '"vendor/**"   # theirs', "  - {package-ecosystem: npm, directory: \"/\", schedule: {interval: weekly}}",
+                     '"vendor/**"   # theirs', "  - {package-ecosystem: docker, directory: \"/\", schedule: {interval: weekly}}",
                      "    schedule: {interval: weekly}"]:
             self.assertIn(kept, edited)
         self.assertNotIn("/.github/rab/gate", edited)
@@ -96,7 +96,7 @@ class ExcludeVendored(unittest.TestCase):
         self.assertEqual(release.exclude_vendored(edited)[0], edited)
 
     def test_unsupported_ecosystems_and_flow_style_entries(self):
-        # Ecosystems that cannot read the copy (cargo, npm, docker...) are not
+        # Ecosystems that cannot read the copy (cargo, docker, gomod...) are not
         # touched; a pip entry in flow style cannot take a new line, so it is
         # reported for a hand edit, and `check` keeps warning about it.
         text = ("version: 2\nupdates:\n  - {package-ecosystem: pip, directory: /, schedule: {interval: weekly}}\n"
@@ -151,7 +151,7 @@ class ExcludeVendored(unittest.TestCase):
         text = ("version: 2\nupdates:\n"
                 "  - package-ecosystem: pip\n    directory: /\n    exclude-paths: &excluded [\"vendor/**\"]\n"
                 "  - package-ecosystem: github-actions\n    directory: /\n    exclude-paths: *excluded\n"
-                "  - package-ecosystem: npm\n    directory: /\n    exclude-paths: *excluded\n")
+                "  - package-ecosystem: docker\n    directory: /\n    exclude-paths: *excluded\n")
         edited, changes = release.exclude_vendored(text)
         self.assertEqual(edited, text)
         self.assertEqual([c.split(":")[0] for c in changes],
@@ -170,6 +170,14 @@ class ExcludeVendored(unittest.TestCase):
             broken, changes = release.exclude_vendored("package-ecosystem: pip\nexclude-paths: [a]\nx: {\n")
         self.assertEqual(broken, "package-ecosystem: pip\nexclude-paths: [a]\nx: {\n")
         self.assertIn("would not be valid YAML", changes[0])
+
+    def test_npm_entries_exclude_the_copy_too(self):
+        # deploy-site's package.json and lockfile are in the copy: npm would update them.
+        text = "version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: /\n    schedule:\n      interval: weekly\n"
+        edited, changes = release.exclude_vendored(text)
+        self.assertEqual(entries(edited)["npm"]["exclude-paths"], [".github/rab/**"])
+        self.assertEqual(changes, ["updates[0] (npm): exclude-paths += .github/rab/**"])
+        self.assertIn("updates[0] (npm) would scan the installed copy", release.dependabot_problems(text)[0])
 
     def test_a_file_without_a_final_newline(self):
         text = "version: 2\nupdates:\n  - package-ecosystem: pip\n    directory: /\n    exclude-paths:\n      - a/**"
@@ -209,6 +217,23 @@ class InstallDependabot(unittest.TestCase):
         written, out = self.install()
         self.assertNotIn(".github/dependabot.yml", written)
         self.assertEqual((self.repo / ".github/dependabot.yml").read_text(), text)
+
+    def test_a_package_json_adds_an_npm_entry(self):
+        (self.repo / "package.json").write_text('{"name": "x"}\n')
+        self.install()
+        found = entries((self.repo / ".github/dependabot.yml").read_text())
+        self.assertEqual(sorted(found), ["github-actions", "npm"])
+        self.assertEqual(found["npm"]["exclude-paths"], [".github/rab/**"])
+
+    def test_the_copy_carries_deploy_site_s_npm_files(self):
+        written, _ = self.install()
+        for path in [".github/rab/deploy-site/package.json", ".github/rab/deploy-site/package-lock.json"]:
+            self.assertIn(path, written)
+        self.assertEqual(release.kit_layout(["deploy-site/package.json", "deploy-site/package-lock.json",
+                                             "node_modules/x/package.json", "docs/package.json"])
+                         , {".github/rab/deploy-site/package.json": "deploy-site/package.json",
+                            ".github/rab/deploy-site/package-lock.json": "deploy-site/package-lock.json",
+                            ".github/rab/docs/package.json": "docs/package.json"})
 
     def test_no_ecosystem_writes_nothing(self):
         self.assertEqual(release.install_dependabot(self.repo), (None, []))
@@ -315,10 +340,14 @@ class Latest(unittest.TestCase):
         with mock.patch("sys.stdout", new_callable=io.StringIO):
             release.install(self.repo)
         self.latest = json.loads((FIXTURES / "releases-latest.json").read_text())
-        # The recorded tree of v2.3.0, with the kit's files as this copy has them.
+        # The recorded tree of v2.3.0, with the kit's files as this copy has them
+        # (files the kit gained since, like deploy-site's, are added).
         self.tree = json.loads((FIXTURES / "tree-v2.3.0.json").read_text())
-        layout = {kit: installed for installed, kit in release.kit_layout(
-            [e["path"] for e in self.tree["tree"]]).items()}
+        layout = {kit: installed for installed, kit in release.kit_files().items()}
+        layout = {kit.relative_to(KIT).as_posix(): installed for kit, installed in layout.items()}
+        listed = {e["path"] for e in self.tree["tree"]}
+        self.tree["tree"] += [{"path": path, "mode": "100644", "type": "blob", "sha": "", "size": 0}
+                              for path in layout if path not in listed]
         for entry in self.tree["tree"]:
             if entry["path"] in layout:
                 entry["sha"] = release.git_blob_sha((self.repo / layout[entry["path"]]).read_bytes())

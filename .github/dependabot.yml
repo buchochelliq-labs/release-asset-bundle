@@ -20,6 +20,7 @@ updates:
       - "/publish-vscode"
       - "/publish-homebrew"
       - "/publish-chocolatey"
+      - "/deploy-site"
       - "/workflows"
       - "/templates"
     schedule:
@@ -38,3 +39,9 @@ updates:
     groups:
       publish-pypi:
         patterns: ["*"]
+  # The wrangler deploy-site installs (package-lock.json). A bump also moves
+  # WRANGLER_VERSION in scripts/release.py: a test fails until it matches.
+  - package-ecosystem: npm
+    directory: "/deploy-site"
+    schedule:
+      interval: weekly

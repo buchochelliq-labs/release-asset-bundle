@@ -40,6 +40,11 @@ packages:
 See the [reference](https://buchochelliq-labs.github.io/release-asset-bundle/configuration/)
 for tags, paths, artifacts and their tests.
 
+Deploying static sites (a marketplace index, documentation) to Cloudflare
+or GitHub Pages from the same file? See
+[Sites](https://buchochelliq-labs.github.io/release-asset-bundle/sites/)
+(`sites:`, `release.py site`, the `deploy-site` action).
+
 Releasing packages that live in several repositories from one place, in
 order, from pinned CI artifacts? See
 [Estate releases](https://buchochelliq-labs.github.io/release-asset-bundle/estate/)

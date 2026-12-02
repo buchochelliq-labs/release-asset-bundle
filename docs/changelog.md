@@ -46,18 +46,47 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
-### Unreleased
+### v2.4.0
+
+**`sites:` deploys static sites to several hosts from one descriptor.** A
+`rab.yml` can now declare static sites (`name`, `root`, an optional `build`,
+a host-neutral `cache` and `headers` policy, `verify` files, and `targets`),
+and may have `sites:` without `packages:`. `check` validates them: unique
+names, known target kinds and their fields, path patterns, cache values,
+overlapping rules that would set one header twice, and no credentials in the
+file. `release.py site plan|build|render|deploy|verify` renders each host's
+files, deploys and fetches the `verify` files back, comparing their SHA-256
+with the build; a build missing a `verify` file is refused by `render`, before
+any host uploads it. Two hosts: **Cloudflare** (an assets-only Worker deployed with
+wrangler 4.169.1, on a Custom Domain or its workers.dev URL,
+`cache` and `headers` written to `_headers`; the action installs wrangler from
+`deploy-site/package-lock.json`, every dependency integrity-locked, with
+`npm ci --ignore-scripts`; `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` from the environment only) and **GitHub Pages**
+(`actions/upload-pages-artifact` and `actions/deploy-pages`; Pages ignores
+`cache` and `headers`). The new `deploy-site` action is installed with the
+others, and `templates/sites.yml` shows a deploy job per host, each in its own
+environment with the least permissions it needs. Each host is one class in
+`SITE_HOSTS`, so another (Fastly, S3, Bunny) adds without changing the
+descriptor. Existing `rab.yml` files and workflows are unchanged. See
+[Sites](sites.md).
+
+rab's own documentation is now deployed this way: rab's `rab.yml` declares the
+`docs` site (no packages), and `docs.yml` builds it with `site build` and
+deploys it with `deploy-site`, which checks that Pages serves the built
+`index.html` and `sites/index.html`.
 
 **Dependabot stays off the installed copy; rab's pins are updated here (#37).**
 Dependabot opened pull requests against `.github/rab/` in repositories that
 install rab (its hashed `publish-pypi/requirements.txt`, for one), and they
 could never pass `vendored`. `install` now adds Dependabot's `exclude-paths`
 for `.github/rab/**` (and `.github/workflows/rab-build.yml`) to the
-`github-actions` and `pip` entries of `.github/dependabot.yml`, editing it line
+`github-actions`, `pip` and `npm` (for `deploy-site`'s wrangler lockfile)
+entries of `.github/dependabot.yml`, editing it line
 by line and keeping its comments and other entries, or writes a minimal one
 when there is none. `check` warns when a configuration would still scan the
 copy. rab's own Dependabot now also lists `publish-homebrew`,
-`publish-chocolatey` and `publish-pypi`'s requirements, and a test keeps the
+`publish-chocolatey`, `deploy-site` and `publish-pypi`'s requirements, and a test keeps the
 list complete. `status` starts with whether the installed copy is behind rab's
 latest release and which of its files differ (two unauthenticated GitHub API
 requests; `--offline` skips them). `templates/rab-update.yml` is an optional

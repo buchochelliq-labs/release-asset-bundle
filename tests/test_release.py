@@ -1548,7 +1548,7 @@ class Install(unittest.TestCase):
         for path in [".github/rab/scripts/release.py", ".github/rab/gate/action.yml",
                      ".github/rab/plan/action.yml", ".github/rab/build/action.yml",
                      ".github/rab/publish-github/action.yml", ".github/workflows/rab-build.yml",
-                     ".github/rab/publish-pypi/requirements.txt",
+                     ".github/rab/publish-pypi/requirements.txt", ".github/rab/deploy-site/action.yml",
                      ".github/workflows/release.yml", ".github/rab/manifest.json"]:
             self.assertIn(path, written)
             self.assertTrue((self.repo / path).is_file(), path)
@@ -2856,6 +2856,8 @@ class NoDockerInComposites(unittest.TestCase):
         "dtolnay/rust-toolchain": "composite (run steps only)",
         "PyO3/maturin-action": "node24 (its manylinux images are named from its inputs)",
         "actions/attest-build-provenance": "composite (actions/attest, node24)",
+        "actions/upload-pages-artifact": "composite (tar, then actions/upload-artifact)",
+        "actions/deploy-pages": "node24",
     }
 
     def problems(self, where, document):
