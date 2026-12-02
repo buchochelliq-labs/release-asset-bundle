@@ -4961,21 +4961,45 @@ def index_rotate(index, base, main_pub, backup_pub=None, revoke_main=False):
     return path, lines
 
 
-def index_deploy(index, data, deploy=None):
-    """Deploy the sites an index names in `deploy:` after it is signed, through
-    SITE_DEPLOY (name, rab.yml as a mapping), which rab.yml's `sites:`
-    support provides. Returns the names deployed."""
+def index_deploy(index, base, deploy=None):
+    """Deploy the sites an index names in `deploy:`, once it is signed,
+    through SITE_DEPLOY. Returns a line per site."""
     deploy = deploy or SITE_DEPLOY
-    if index.deploy and deploy is None:
-        raise RuntimeError(f"{index.name} deploys {', '.join(index.deploy)}, but this rab cannot deploy sites yet")
+    lines = []
     for name in index.deploy:
-        deploy(name, data)
-    return list(index.deploy)
+        lines += deploy(name, base)
+    return lines
 
 
-# The site deploy an index's `deploy:` calls: set by the `sites:` support to a
-# function (site name, rab.yml mapping) -> None. None: no site deploys here.
-SITE_DEPLOY = None
+def deploy_index_site(name, base):
+    """SITE_DEPLOY: deploy rab.yml's site `name` with `deploy_site` (the
+    `sites:` support), each target in turn, built, rendered, deployed and
+    verified (its `verify:` files fetched back). A GitHub Pages target is not
+    deployed here: Pages deploys only from a workflow, with an OIDC token
+    (the deploy-site action), so its own Pages workflow publishes the signed
+    commit once it lands on the branch. Returns a line per target."""
+    sites = globals()
+    if "deploy_site" not in sites:
+        raise RuntimeError(f"deploy names site {name}, but this rab has no sites: support (release.py site); "
+                           "install a rab that has it")
+    base = Path(base)
+    site = sites["find_site"](files_on_disk(base), name)
+    lines = []
+    for target in site.targets:
+        label = f"site {site.name} ({sites['target_name'](target)})"
+        if target["kind"] == "github-pages":
+            lines.append(f"{label}: GitHub Pages deploys from its own workflow (the deploy-site action) when the "
+                         "signed index reaches the branch; not deployed here")
+            continue
+        served = sites["deploy_site"](site, target, base)
+        lines.append(f"{label}: deployed, served at {served}")
+    return lines
+
+
+# The site deploy an index's `deploy:` calls: a function (site name,
+# repository root) -> lines to print. deploy_index_site uses the `sites:`
+# support's deploy_site; tests replace it.
+SITE_DEPLOY = deploy_index_site
 
 
 def index_fetch(url):
@@ -5301,8 +5325,8 @@ def index_main(args, gh=None, fetch=index_fetch, now=None, base=None):
                 print(f"error: the live index cannot be trusted: {problem}", file=sys.stderr)
                 return 1
         elif args.index == "deploy":
-            deployed = index_deploy(index, data)
-            print(f"deployed {', '.join(deployed)}" if deployed else f"{index.name} deploys no sites")
+            lines = index_deploy(index, base)
+            print("\n".join(lines) if lines else f"{index.name} deploys no sites")
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

@@ -791,14 +791,31 @@ class Commands(unittest.TestCase):
         self.assertIn("keys-2.json.backup.minisig is missing", err)
 
     def test_deploy_calls_the_sites_hook(self):
-        self.assertEqual(r.index_deploy(self.repo.index, {}), [])
-        index = r.Index(**{**self.repo.index.__dict__, "deploy": ("www",)})
-        with self.assertRaisesRegex(RuntimeError, "cannot deploy sites yet"):
-            r.index_deploy(index, {})
-        deployed = []
-        self.assertEqual(r.index_deploy(index, {"sites": []}, lambda name, data: deployed.append(name)), ["www"])
-        self.assertEqual(deployed, ["www"])
+        self.assertEqual(r.index_deploy(self.repo.index, self.repo.path), [])
+        index = r.Index(**{**self.repo.index.__dict__, "deploy": ("www", "docs")})
+        calls = []
+        lines = r.index_deploy(index, self.repo.path, lambda name, base: calls.append((name, base)) or [name])
+        self.assertEqual((lines, calls), (["www", "docs"], [("www", self.repo.path), ("docs", self.repo.path)]))
+        self.assertIs(r.SITE_DEPLOY, r.deploy_index_site)
 
+    def test_without_sites_support_deploy_says_so(self):
+        index = r.Index(**{**self.repo.index.__dict__, "deploy": ("www",)})
+        with mock.patch.dict(r.__dict__), self.assertRaisesRegex(RuntimeError, "no sites: support"):
+            r.__dict__.pop("deploy_site", None)
+            r.index_deploy(index, self.repo.path)
+
+    def test_each_target_through_deploy_site_and_pages_left_to_its_workflow(self):
+        site = mock.Mock(targets=({"kind": "cloudflare", "project": "mp"}, {"kind": "github-pages"}))
+        site.name = "www"
+        deployed = []
+        fakes = {"find_site": lambda read, name: site if name == "www" else None,
+                 "target_name": lambda target: target.get("name") or target["kind"],
+                 "deploy_site": lambda s, target, base: deployed.append((s, target, base)) or "https://mp.example/"}
+        with mock.patch.dict(r.__dict__, fakes):
+            lines = r.deploy_index_site("www", self.repo.path)
+        self.assertEqual(deployed, [(site, site.targets[0], self.repo.path)])
+        self.assertEqual(lines[0], "site www (cloudflare): deployed, served at https://mp.example/")
+        self.assertIn("site www (github-pages): GitHub Pages deploys from its own workflow", lines[1])
 
 class Kit(unittest.TestCase):
     def test_install_ships_the_action_and_the_template_only_with_indexes(self):
