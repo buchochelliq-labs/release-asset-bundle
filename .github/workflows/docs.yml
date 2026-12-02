@@ -46,6 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read     # deploy-site waits until the run lists the Pages artifact
       pages: write
       id-token: write
     environment:
