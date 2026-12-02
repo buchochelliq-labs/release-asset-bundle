@@ -251,7 +251,9 @@ class InstallDependabot(unittest.TestCase):
                  "package.json": '{"name": "tool", "version": "1.0.0"}\n'}
         for name, text in files.items():
             (self.repo / name).write_text(text)
+        # Outside Actions, so the warning has its terminal prefix (in CI it is ::warning::).
         with mock.patch.object(release, "root", return_value=self.repo), \
+                mock.patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
                 mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(release.main(["check"]), 0)
