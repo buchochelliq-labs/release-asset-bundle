@@ -96,6 +96,18 @@ rendered, deployed, verified) and leaves a GitHub Pages target to its own
 Pages workflow. See
 [Signed indexes](indexes.md), with the threat model.
 
+**Security: the kit's locked tools move past six advisories.** Repositories
+that install rab saw these as high-severity Dependabot alerts on
+`.github/rab/`. `publish-pypi/requirements.txt` is compiled again with
+`--exclude-newer 2026-11-22`: dnspython 2.9.0 → 2.9.2 (GHSA-vvf4-9x63-8xvv,
+CVE-2026-128089); pyasn1 0.6.4 (GHSA-2qm8-x737-gmw5, GHSA-fm9c-5rcf-2q5p,
+GHSA-mm57-4v3p-rchx, GHSA-9m75-vc3g-4x39) is no longer installed, as
+pypi-attestations 0.0.31 does its ASN.1 with `cryptography`; pypi-attestations
+0.0.30 → 0.0.31 and sigstore 4.5.1 → 4.6.0. `deploy-site/package-lock.json`
+takes ws 8.21.0 → 8.23.1 (GHSA-37g9-w4hg-h9qr) through an npm `overrides`
+entry, since every wrangler up to 4.170.0 has a miniflare that pins ws 8.21.0;
+wrangler stays 4.169.1. Nothing else changes; reinstall rab to pick them up.
+
 ### v2.4.0
 
 **`sites:` deploys static sites to several hosts from one descriptor.** A
