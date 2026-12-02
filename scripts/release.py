@@ -2966,8 +2966,11 @@ SECRET_KEY = re.compile(r"token|secret|passw|api[_-]?key|credential|private[_-]?
 # refuses to overwrite).
 RENDERED = "# Written by rab (release.py site render) from rab.yml; do not edit."
 RENDERED_FILES = ("_headers",)  # every name a host renders: rab's own copies are removed for other hosts
+# The deploy-site action installs wrangler from deploy-site/package-lock.json
+# and passes it in RAB_WRANGLER; `npx wrangler@WRANGLER_VERSION` (the same
+# version, a test checks) is for running `site deploy` by hand.
 WRANGLER_VERSION = "4.169.1"
-WRANGLER_ENV = "RAB_WRANGLER"  # a command to run instead of `npx wrangler@<pinned>` (tests, local wrangler)
+WRANGLER_ENV = "RAB_WRANGLER"  # the wrangler command to run instead (the action's locked install, tests)
 # The Workers runtime date the Worker is deployed with: it only serves static
 # assets, so the date changes nothing it does; moved with WRANGLER_VERSION.
 COMPATIBILITY_DATE = "2026-11-01"
@@ -3578,6 +3581,9 @@ def kit_files(kit=KIT):
         files[f"{VENDOR}/{action.parent.name}/action.yml"] = action
     for lock in sorted(kit.glob("*/requirements.txt")):  # what an action installs, hashes pinned
         files[f"{VENDOR}/{lock.parent.name}/requirements.txt"] = lock
+    for name in ("package.json", "package-lock.json"):  # npm tools an action installs, integrity locked
+        for lock in sorted(kit.glob(f"*/{name}")):
+            files[f"{VENDOR}/{lock.parent.name}/{name}"] = lock
     # The release-mode step that `estate` checks packages embed, and `estate step` writes.
     files[f"{VENDOR}/estate/release_mode_step.sh"] = kit / "estate" / "release_mode_step.sh"
     return files

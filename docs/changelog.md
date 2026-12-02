@@ -54,8 +54,10 @@ overlapping rules that would set one header twice, and no credentials in the
 file. `release.py site plan|build|render|deploy|verify` renders each host's
 files, deploys and fetches the `verify` files back, comparing their SHA-256
 with the build. Two hosts: **Cloudflare** (an assets-only Worker deployed with
-wrangler 4.169.1 through `npx`, on a Custom Domain or its workers.dev URL,
-`cache` and `headers` written to `_headers`; `CLOUDFLARE_API_TOKEN` and
+wrangler 4.169.1, on a Custom Domain or its workers.dev URL,
+`cache` and `headers` written to `_headers`; the action installs wrangler from
+`deploy-site/package-lock.json`, every dependency integrity-locked, with
+`npm ci --ignore-scripts`; `CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` from the environment only) and **GitHub Pages**
 (`actions/upload-pages-artifact` and `actions/deploy-pages`; Pages ignores
 `cache` and `headers`). The new `deploy-site` action is installed with the

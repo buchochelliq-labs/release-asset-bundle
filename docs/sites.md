@@ -115,11 +115,19 @@ from `cache` and `headers`, writes a wrangler config to a temporary directory,
 and runs
 
 ```sh
-npx --yes wrangler@<pinned> deploy --config <temporary>/wrangler.json
+wrangler deploy --config <temporary>/wrangler.json
 ```
 
-with wrangler pinned to an exact version in `release.py` (`WRANGLER_VERSION`;
-a new rab moves it). The config is:
+The `deploy-site` action installs wrangler from
+`deploy-site/package-lock.json`, which locks wrangler and every package it
+pulls in, each with its integrity hash, so a deploy runs exactly the reviewed
+code. It runs `npm ci --ignore-scripts` into a temporary directory (never into
+`.github/rab/`, which `vendored` checks) and passes that wrangler to `site
+deploy` in `RAB_WRANGLER`. Run by hand without `RAB_WRANGLER`, `site deploy`
+uses `npx --yes wrangler@<version>`, the same exact version
+(`WRANGLER_VERSION` in `release.py`, which a test keeps equal to the lock) but
+with its dependencies resolved at run time. A new rab moves both; Dependabot
+proposes lock updates. The config is:
 
 ```json
 {
@@ -142,6 +150,7 @@ a new rab moves it). The config is:
 - A path with no file gets the nearest `404.html` with status 404, as on
   GitHub Pages.
 
+wrangler reads `_headers` from the directory and never uploads it as a page.
 `site plan` shows the `_headers` and the config without deploying.
 
 The credentials are read from the environment, never from `rab.yml`, and never
@@ -270,7 +279,9 @@ and `vendored` checks it.
 Its output `url` is the address the site is served at. The Cloudflare
 credentials reach only the deploy step, as environment variables.
 
-For Cloudflare it sets up Node 24 (no cache) and runs `site deploy`. For
+For Cloudflare it sets up Node 24 (no cache), installs the locked wrangler
+from `package-lock.json` (`npm ci --ignore-scripts`, into `$RUNNER_TEMP`),
+and runs `site deploy` with it. For
 GitHub Pages it runs `site render`, then `upload-pages-artifact`,
 `deploy-pages` and `site verify` against the deployed URL.
 

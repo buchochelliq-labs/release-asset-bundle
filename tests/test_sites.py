@@ -494,13 +494,30 @@ class Action(unittest.TestCase):
         self.assertEqual(with_token[0]["env"]["CLOUDFLARE_API_TOKEN"], "${{ inputs.cloudflare-api-token }}")
         self.assertNotIn("inputs.cloudflare", with_token[0]["run"], "never on the command line")
 
+    def test_wrangler_is_locked_at_the_pinned_version(self):
+        package = json.loads((KIT / "deploy-site" / "package.json").read_text())
+        lock = json.loads((KIT / "deploy-site" / "package-lock.json").read_text())
+        self.assertEqual(package["dependencies"], {"wrangler": release.WRANGLER_VERSION}, "an exact version")
+        self.assertEqual(lock["packages"][""]["dependencies"], package["dependencies"])
+        self.assertEqual(lock["packages"]["node_modules/wrangler"]["version"], release.WRANGLER_VERSION)
+        unlocked = [name for name, entry in lock["packages"].items()
+                    if name and not entry.get("link") and not entry.get("integrity", "").startswith("sha512-")]
+        self.assertEqual(unlocked, [], "every package carries its integrity hash")
+        steps = self.action["runs"]["steps"]
+        install = next(s["run"] for s in steps if "npm ci" in s.get("run", ""))
+        self.assertIn("--ignore-scripts", install)
+        self.assertIn('"$RUNNER_TEMP/rab-wrangler"', install, "never into the installed copy")
+        deploy = next(s for s in steps if s.get("id") == "cloudflare")
+        self.assertEqual(deploy["env"]["RAB_WRANGLER"], "${{ steps.wrangler.outputs.command }}")
+
     def test_install_ships_it_and_vendored_checks_it(self):
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d)
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
             with contextlib.redirect_stdout(io.StringIO()):
                 written = release.install(repo)
-            self.assertIn(".github/rab/deploy-site/action.yml", written)
+            for path in ("action.yml", "package.json", "package-lock.json"):
+                self.assertIn(f".github/rab/deploy-site/{path}", written)
             self.assertNotIn(".github/workflows/sites.yml", written, "the sites template is copied by hand")
             self.assertEqual(release.vendored(repo), [])
             action = repo / ".github/rab/deploy-site/action.yml"
