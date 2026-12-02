@@ -46,7 +46,31 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
-### Unreleased
+### v2.4.1
+
+**Fixed: `deploy-site` failed GitHub Pages deploys on timing.** Two
+consecutive docs deploys from rs-rich-cli (on v2.4.0) failed, each in a
+different step:
+
+- `deploy-pages` ran one second after `upload-pages-artifact` and did not
+  find the artifact yet (*No artifacts named "github-pages" were found for
+  this workflow run*). The action now waits until the run lists the artifact
+  (the new `site wait-artifact`, with `actions: read`; without it, a warning
+  and no wait; its 120-second budget includes the time requests take, and a
+  stalled response only ends the wait early), and runs `deploy-pages` up to three times, 20 then 30 seconds
+  apart, when an attempt fails quickly as that lookup does. An attempt that
+  fails after two minutes is not retried.
+- `site verify` gave up after a minute while Pages still served the previous
+  build. Verification now waits per host: GitHub Pages up to 300 seconds,
+  backing off from 5 to 30 seconds between tries; Cloudflare keeps about a
+  minute, 6 seconds apart. A target's new `verify_timeout` (0 to 1800
+  seconds) replaces its host's window, and `check` validates it; `site plan`
+  shows each target's window and `site verify --timeout` sets it for one run.
+  Each wait is announced in the log.
+
+`templates/sites.yml` and rab's own `docs.yml` give the Pages job
+`actions: read`; a copied `sites.yml` should add it (without it the deploy
+still retries). See [Sites](sites.md#github-pages).
 
 **Signed indexes: `indexes:` in `rab.yml` and `release.py index` (#35).** A
 signed index (a plugin marketplace's `index.json`, say) is built, given the

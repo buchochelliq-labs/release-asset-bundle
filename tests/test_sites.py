@@ -109,6 +109,16 @@ class Descriptor(unittest.TestCase):
             "site two target cloudflare: domain is a host name, e.g. docs.example.com (no scheme, path or port)",
         ])
 
+    def test_verify_timeout_per_target(self):
+        self.assertEqual(errors_of(targets=[{"kind": "github-pages", "verify_timeout": 600},
+                                            {"kind": "cloudflare", "project": "docs", "verify_timeout": 0}]), [])
+        for bad in (-1, 1801, 1.5, "300", True, None):
+            message = ("site docs target github-pages: verify_timeout is how long `verify` waits for the host to "
+                       "serve the deploy, in whole seconds, 0 to 1800 (github-pages's default: 300)")
+            self.assertEqual(errors_of(targets=[{"kind": "github-pages", "verify_timeout": bad}]), [message], bad)
+        self.assertIn("(cloudflare's default: 60)",
+                      errors_of(targets=[{"kind": "cloudflare", "project": "d", "verify_timeout": 9999}])[0])
+
     def test_two_targets_of_one_kind_are_told_apart_by_name(self):
         targets = [{"kind": "cloudflare", "name": "staging", "project": "docs-staging"},
                    {"kind": "cloudflare", "name": "production", "project": "docs"}]
@@ -392,9 +402,9 @@ class Verify(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def verify(self, fetch, tries=3):
-        return release.verify_site(self.site, self.built, "https://m.example.com", fetch=fetch, tries=tries,
-                                   sleep=self.slept.append)
+    def verify(self, fetch, waits=(6, 6), progress=None):
+        return release.verify_site(self.site, self.built, "https://m.example.com", fetch=fetch, waits=waits,
+                                   sleep=self.slept.append, progress=progress)
 
     def serving(self, files, log=None):
         def fetch(url):
@@ -427,16 +437,143 @@ class Verify(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             self.verify(fetch)
         message = str(caught.exception)
-        self.assertIn("https://m.example.com/ does not serve what was built, after 3 tries", message)
+        self.assertIn("https://m.example.com/ does not serve what was built, after 3 tries over 12 s", message)
+        self.assertIn("longer `verify_timeout`", message)
         stale, built = hashlib.sha256(b"stale\n").hexdigest(), hashlib.sha256(b'{"plugins": []}\n').hexdigest()
         self.assertIn(f"index.json: served sha256 {stale}, built {built}", message)
         self.assertIn("index.json.minisig: HTTP 404", message)
         self.assertEqual(len(self.slept), 2)
 
+    def test_the_waits_back_off_and_add_up_to_the_timeout(self):
+        self.assertEqual(release.verify_waits(60, 6, 6), [6] * 10)
+        self.assertEqual(release.verify_waits(300, 5, 30), [5, 10, 20] + [30] * 8 + [25])
+        self.assertEqual(sum(release.verify_waits(300, 5, 30)), 300)
+        self.assertEqual(release.verify_waits(7, 5, 30), [5, 2], "the last wait is cut to the timeout")
+        self.assertEqual(release.verify_waits(0, 5, 30), [], "0: a single try")
+
+    def test_each_host_has_its_own_window(self):
+        cloudflare = release.target_verify_waits({"kind": "cloudflare", "project": "p"})
+        pages = release.target_verify_waits({"kind": "github-pages"})
+        self.assertEqual(sum(cloudflare), 60, "Cloudflare keeps about a minute, 6 s apart")
+        self.assertEqual(set(cloudflare), {6})
+        self.assertEqual(sum(pages), 300, "Pages can take minutes to switch to a new deploy")
+        self.assertEqual(pages[0], 5)
+        self.assertEqual(max(pages), 30)
+        self.assertEqual(sum(release.target_verify_waits({"kind": "github-pages", "verify_timeout": 600})), 600)
+        self.assertEqual(release.target_verify_waits({"kind": "cloudflare", "verify_timeout": 0}), [])
+
+    def test_pages_switching_after_a_few_minutes_passes(self):
+        # rs-rich-cli run 46841994778: Pages served the old index.html a minute
+        # after deploy-pages succeeded. Here it switches at four minutes.
+        clock = []
+
+        def fetch(url):
+            new = sum(clock) >= 240
+            if "index.json.minisig" in url:
+                return 200, b"sig\n" if new else b"old sig\n"
+            return 200, b'{"plugins": []}\n' if new else b"old\n"
+        said = []
+        waits = release.target_verify_waits({"kind": "github-pages"})
+        lines = release.verify_site(self.site, self.built, "https://m.example.com", fetch=fetch, waits=waits,
+                                    sleep=clock.append, progress=said.append)
+        self.assertEqual(len(lines), 2)
+        self.assertGreaterEqual(sum(clock), 240)
+        self.assertLess(sum(clock), 300)
+        self.assertEqual(len(said), len(clock), "a line before each wait, so a long wait is not silent")
+        self.assertIn("index.json, index.json.minisig not yet as built (try 1 of 13); trying again in 5 s", said[0])
+        # The window Cloudflare keeps (about a minute) would have failed.
+        clock.clear()
+        with self.assertRaises(RuntimeError) as caught:
+            release.verify_site(self.site, self.built, "https://m.example.com", fetch=fetch,
+                                waits=release.target_verify_waits({"kind": "cloudflare", "project": "p"}),
+                                sleep=clock.append)
+        self.assertIn("after 11 tries over 60 s", str(caught.exception))
+
+    def test_deploy_verifies_with_the_targets_window(self):
+        target = {"kind": "cloudflare", "project": "p", "domain": "m.example.com", "verify_timeout": 30}
+        site = release.Site("m", "site", verify=("index.json",), targets=(target,))
+        seen = {}
+
+        def verify_site(site, directory, url, waits, progress):
+            seen.update(url=url, waits=waits)
+            return []
+        with mock.patch.object(release.Cloudflare, "deploy", return_value="https://m.example.com/"), \
+                mock.patch.object(release, "verify_site", verify_site):
+            release.deploy_site(site, target, self.built, self.built)
+        self.assertEqual(seen, {"url": "https://m.example.com/", "waits": [6] * 5})
+
     def test_a_site_without_verify_files_says_so(self):
         site = release.Site("d", "site", targets=({"kind": "github-pages"},))
         self.assertEqual(release.verify_site(site, self.built, "https://x/", fetch=None),
                          ["site d: nothing to verify (no `verify:` files)"])
+
+
+class WaitForArtifact(unittest.TestCase):
+    """The wait before deploy-pages: rs-rich-cli run 46875432942 deployed one
+    second after uploading, and deploy-pages found only the earlier artifact."""
+
+    def setUp(self):
+        self.slept, self.urls, self.timeouts, self.now = [], [], [], 0.0
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def wait(self, answers, timeout=20, request_takes=0.0):
+        answers = iter(answers)
+
+        def fetch(url, timeout):
+            self.urls.append(url)
+            self.timeouts.append(timeout)
+            self.now += request_takes
+            return next(answers)
+        return release.wait_for_artifact("github-pages", "o/r", "46875432942", "https://api.example.com/",
+                                         fetch=fetch, timeout=timeout, delay=5, sleep=self.sleep,
+                                         clock=lambda: self.now)
+
+    def test_waits_until_the_run_lists_the_artifact(self):
+        site_docs = {"name": "site-docs", "expired": False}
+        listed, message = self.wait([(200, {"artifacts": [site_docs]}), (200, {"artifacts": [site_docs]}),
+                                     (200, {"artifacts": [site_docs, {"name": "github-pages", "expired": False}]})])
+        self.assertEqual((listed, message), (True, "run 46875432942 lists artifact github-pages (after 10 s)"))
+        self.assertEqual(self.slept, [5, 5])
+        self.assertEqual(self.urls[0], "https://api.example.com/repos/o/r/actions/runs/46875432942/artifacts"
+                                       "?name=github-pages&per_page=100")
+
+    def test_listed_at_once_does_not_wait(self):
+        listed, _ = self.wait([(200, {"artifacts": [{"name": "github-pages"}]})])
+        self.assertTrue(listed)
+        self.assertEqual(self.slept, [])
+
+    def test_gives_up_after_the_timeout_and_deploys_anyway(self):
+        listed, message = self.wait([(200, {"artifacts": []})] * 3 + [(502, None)] * 2, timeout=12)
+        self.assertFalse(listed)
+        self.assertEqual(message, "artifact github-pages: HTTP 502 after 12 s; deploying anyway")
+        self.assertEqual(self.slept, [5, 5, 2])
+
+    def test_a_token_that_cannot_list_says_what_it_needs(self):
+        listed, message = self.wait([(403, None)])
+        self.assertFalse(listed)
+        self.assertIn("the job needs `actions: read`", message)
+        self.assertEqual(self.slept, [])
+
+    def test_slow_requests_count_against_the_timeout(self):
+        # Requests that take 29 s each: the wait still ends at its 120 s, not
+        # after 25 requests and 845 s, and no request may outlast what is left.
+        listed, message = self.wait([(502, None)] * 10, timeout=120, request_takes=29)
+        self.assertFalse(listed)
+        self.assertLessEqual(self.now, 120 + 30)
+        self.assertEqual(len(self.urls), 4)
+        self.assertTrue(all(1 <= t <= 30 for t in self.timeouts))
+        self.assertIn("deploying anyway", message)
+
+    def test_a_stalled_response_is_an_unsuccessful_fetch(self):
+        with mock.patch.object(release, "urlopen", side_effect=TimeoutError("The read operation timed out")):
+            self.assertEqual(release.artifacts_fetch("https://api.example.com/x", timeout=1), (0, None))
+
+    def test_an_expired_artifact_of_that_name_is_not_it(self):
+        listed, _ = self.wait([(200, {"artifacts": [{"name": "github-pages", "expired": True}]})] * 2, timeout=5)
+        self.assertFalse(listed)
 
 
 class Command(unittest.TestCase):
@@ -493,6 +630,31 @@ class Command(unittest.TestCase):
         (self.repo / "rab.yml").write_text(site_yaml(targets=[{"kind": "s3"}]))
         code, _, err = self.main("check")
         self.assertEqual((code, err), (1, "site docs: unknown target kind 's3' (use cloudflare, github-pages)\n"))
+        self.assertEqual(self.main("site", "wait-artifact", env={"GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": ""})[2],
+                         "error: site wait-artifact runs in a workflow: GITHUB_RUN_ID not set\n")
+
+    def test_verify_takes_the_targets_timeout_or_the_flag(self):
+        (self.repo / "rab.yml").write_text(MARKETPLACE.replace("      - kind: github-pages\n",
+                                                               "      - kind: github-pages\n        verify_timeout: 20\n"))
+        built = self.repo / "_site"
+        built.mkdir()
+        (built / "index.json").write_text("x")
+        (built / "index.json.minisig").write_text("y")
+        seen = []
+
+        def verify_site(site, directory, url, waits, progress):
+            seen.append(waits)
+            return ["ok"]
+        with mock.patch.object(release, "verify_site", verify_site):
+            args = ("site", "verify", "--site", "marketplace", "--target", "github-pages", "--url", "https://x/")
+            self.assertEqual(self.main(*args)[:2], (0, "ok\n"))
+            self.assertEqual(self.main(*args, "--timeout", "0")[0], 0)
+            self.assertEqual(self.main(*args, "--timeout", "4000")[2],
+                             "error: --timeout is whole seconds, 0 to 1800\n")
+        self.assertEqual(seen, [[5, 10, 5], []])
+        code, out, _ = self.main("site", "plan", "--site", "marketplace")
+        timeouts = {t["name"]: t["verify_timeout"] for t in json.loads(out)["sites"][0]["targets"]}
+        self.assertEqual(timeouts, {"cloudflare": 60, "github-pages": 20})
 
 
 class Action(unittest.TestCase):
@@ -525,6 +687,31 @@ class Action(unittest.TestCase):
         deploy = next(s for s in steps if s.get("id") == "cloudflare")
         self.assertEqual(deploy["env"]["RAB_WRANGLER"], "${{ steps.wrangler.outputs.command }}")
 
+    def test_pages_waits_for_the_artifact_then_tries_the_deploy_three_times(self):
+        steps = self.action["runs"]["steps"]
+        ids = [s.get("id") for s in steps]
+        upload = next(i for i, s in enumerate(steps) if "upload-pages-artifact" in s.get("uses", ""))
+        self.assertEqual(ids[upload + 1:upload + 7], ["artifact", "pages1", "retry1", "pages2", "retry2", "pages3"])
+        wait = steps[upload + 1]
+        self.assertIn("site wait-artifact --name github-pages", wait["run"])
+        self.assertEqual(wait["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
+        deploys = [s for s in steps if "deploy-pages" in s.get("uses", "")]
+        self.assertEqual(len({s["uses"] for s in deploys}), 1, "one pinned deploy-pages")
+        self.assertEqual([s.get("continue-on-error", False) for s in deploys], [True, True, False],
+                         "the last attempt fails the action")
+        self.assertIn("steps.pages1.outcome == 'failure'", steps[upload + 3]["if"])
+        self.assertIn("steps.pages1.outcome == 'failure'", steps[upload + 4]["if"])
+        self.assertIn("steps.pages2.outcome == 'failure'", steps[upload + 5]["if"])
+        self.assertIn("steps.pages2.outcome == 'failure'", steps[upload + 6]["if"])
+        for retry, started in ((steps[upload + 3], "artifact"), (steps[upload + 5], "retry1")):
+            self.assertEqual(retry["env"]["STARTED"], f"${{{{ steps.{started}.outputs.started }}}}")
+            self.assertIn('-gt 120 ]', retry["run"], "a deploy that ran a while is not retried")
+            self.assertIn('sleep "$PAUSE"', retry["run"])
+        verify = next(s for s in steps if "site verify" in s.get("run", ""))
+        for attempt in ("pages1", "pages2", "pages3"):
+            self.assertIn(f"steps.{attempt}.outputs.page_url", verify["env"]["URL"])
+            self.assertIn(f"steps.{attempt}.outputs.page_url", self.action["outputs"]["url"]["value"])
+
     def test_install_ships_it_and_vendored_checks_it(self):
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d)
@@ -547,7 +734,7 @@ class Action(unittest.TestCase):
         jobs = workflow["jobs"]
         self.assertEqual(jobs["deploy-cloudflare"]["permissions"], {"contents": "read"})
         self.assertEqual(jobs["deploy-pages"]["permissions"],
-                         {"contents": "read", "pages": "write", "id-token": "write"})
+                         {"contents": "read", "actions": "read", "pages": "write", "id-token": "write"})
         self.assertEqual(jobs["deploy-pages"]["environment"]["name"], "github-pages")
         self.assertEqual(jobs["deploy-cloudflare"]["environment"]["name"], "cloudflare")
         for job in ("deploy-cloudflare", "deploy-pages"):
