@@ -72,7 +72,7 @@ rendered, deployed, verified) and leaves a GitHub Pages target to its own
 Pages workflow. See
 [Signed indexes](indexes.md), with the threat model.
 
-**Security: the kit's locked tools move past four advisories.** Repositories
+**Security: the kit's locked tools move past six advisories.** Repositories
 that install rab saw these as high-severity Dependabot alerts on
 `.github/rab/`. `publish-pypi/requirements.txt` is compiled again with
 `--exclude-newer 2026-11-22`: dnspython 2.9.0 → 2.9.2 (GHSA-vvf4-9x63-8xvv,
