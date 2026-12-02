@@ -230,6 +230,10 @@ class Minisign(unittest.TestCase):
             from cryptography.hazmat.primitives import serialization
         except ImportError:
             self.skipTest("cryptography is not installed")
+        except BaseException as error:  # a broken install can panic in pyo3 instead
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            self.skipTest(f"cryptography cannot be loaded here: {type(error).__name__}")
         private = Ed25519PrivateKey.from_private_bytes(MAIN1.seed)
         public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         self.assertEqual(public, MAIN1.raw_public)
