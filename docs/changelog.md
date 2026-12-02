@@ -46,6 +46,32 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
+### Unreleased
+
+**Signed indexes: `indexes:` in `rab.yml` and `release.py index` (#35).** A
+signed index (a plugin marketplace's `index.json`, say) is built, given the
+next serial (rollback protection) and a new expiry (freeze protection),
+signed with minisign and verified against a key chain of generations
+(`keys/keys-N.json`, each rotation signed by the backup key), in exactly the
+rs-rich marketplace's formats, so its clients need no change. `index
+check|status|verify` verify the chain and the index in pure Python (nothing
+to install); `index sign` takes the key and its password from
+`RAB_MINISIGN_KEY` and `RAB_MINISIGN_PASSWORD` only, keeps them out of the
+build, never prints them and refuses a key not encrypted with a password; the
+signer is an adapter, so cosign can follow. `index rotate` writes the next
+generation and how to sign it offline. A new `sign-index` action and a
+`sign-index.yml` template (installed when `rab.yml` declares an index) sign
+when due (`resign_every`, a changed build, or `warn_before`), in a protected
+environment; first `index cancel-stale` cancels older runs stuck waiting for
+approval (or says the token cannot), and on the schedule `index alert` keeps
+one issue open while the live index is within `warn_before` of expiring or
+does not verify, closing it once a fresh one is live. A `rab.yml` may now
+declare only indexes (or sites). `deploy:` names sites from `sites:`; `index
+deploy` deploys each Cloudflare target with `site`'s `deploy_site` (built,
+rendered, deployed, verified) and leaves a GitHub Pages target to its own
+Pages workflow. See
+[Signed indexes](indexes.md), with the threat model.
+
 ### v2.4.0
 
 **`sites:` deploys static sites to several hosts from one descriptor.** A

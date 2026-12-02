@@ -128,6 +128,30 @@ Commands (estate: packages of several repositories, from release.json):
                 Every estate command but step takes --manifest (default
                 release.json at the repository root).
 
+Commands (signed indexes: rab.yml's `indexes:`, see docs/indexes.md):
+    index check the key chain (keys/keys-N.json and their rotation signatures)
+                and the committed index verify; expiry is reported.
+    index sign  build the index, set the next serial, `generated` and
+                `expires`, sign it with the key in RAB_MINISIGN_KEY (and
+                RAB_MINISIGN_PASSWORD), and verify it with the newest
+                generation's main key.
+    index verify [--live]
+                verify the committed index, or the one served at its `url:`.
+    index status
+                serial, signer, time to expiry and whether it is due.
+    index due [--force]
+                whether it needs signing now; writes `due` to GITHUB_OUTPUT.
+    index rotate --main-pub PUB [--backup-pub PUB] [--revoke-main]
+                write the next keys-N.json and print how to sign it offline.
+    index alert open, update or close one issue when the live index is within
+                `warn_before` of expiring or does not verify.
+    index cancel-stale
+                cancel this workflow's older runs still waiting for approval.
+    index deploy
+                deploy the sites the index names in `deploy:`.
+                Every index command but cancel-stale takes --name (needed when
+                rab.yml declares more than one index).
+
 Registries: github (GitHub Releases), crates.io, pypi, npm, vscode (Visual
 Studio Marketplace, and Open VSX with `open-vsx: true`). Artifact kinds:
 rust-binary, python, maturin, vsix, ci-artifact and command. Requires Python 3.11+, git and PyYAML (for rab.yml); `tag`
@@ -530,13 +554,16 @@ def manifest_info(read, package):
 
 def check(read):
     """Every way rab.yml can disagree with the repository, as messages."""
+    data = config_data(read)
+    extra = index_errors(data, read) if data else []
     try:
         data = parse_config(read_config(read)[1])
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError):
         data = {}
     site_problems = site_errors(data.get("sites")) if isinstance(data, dict) else []
-    if isinstance(data, dict) and not data.get("packages") and data.get("sites") is not None:
-        return site_problems  # a repository that only deploys sites
+    if isinstance(data, dict) and not data.get("packages") and (data.get("sites") is not None
+                                                                 or data.get("indexes") is not None):
+        return extra + site_problems  # a repository that only signs indexes or deploys sites
     try:
         release = load(read)
     except (ValueError, tomllib.TOMLDecodeError, KeyError) as error:
@@ -579,7 +606,7 @@ def check(read):
             index = position.get((package.registry, dependency))
             if index is not None and index > position[(package.registry, package.name)]:
                 errors.append(f"{package.name} is listed before {dependency}, which it depends on")
-    return errors + site_problems
+    return errors + extra + site_problems
 
 
 def sync(read=None, path=None):
@@ -3680,8 +3707,15 @@ def install(target=None, kit=KIT):
     written += [f"{VENDOR}/README.md", MANIFEST]
     starter = target / ".github" / "workflows" / "release.yml"
     if not starter.exists():
+        starter.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(kit / "templates" / "release.yml", starter)
         written.append(".github/workflows/release.yml")
+    # A repository whose rab.yml declares signed indexes gets the signing
+    # workflow too, when it has none: its own file, edited like release.yml.
+    signing = target / ".github" / "workflows" / "sign-index.yml"
+    if not signing.exists() and (config_data(files_on_disk(target)) or {}).get("indexes"):
+        shutil.copy2(kit / "templates" / "sign-index.yml", signing)
+        written.append(".github/workflows/sign-index.yml")
     dependabot, dependabot_lines = install_dependabot(target)
     if dependabot:
         written.append(dependabot)
@@ -5135,6 +5169,1173 @@ def estate_parser(commands):
     stepper.add_argument("--workflow", help="a publish.yml whose release-mode step to rewrite in place")
 
 
+# ---------------------------------------------------------------------------
+# Signed indexes (rab.yml `indexes:`)
+#
+# A signed index is a JSON document that clients trust only with its detached
+# signature: generalised from the rs-rich plugin marketplace, whose formats it
+# keeps byte for byte. The index carries a `serial` that only grows (rollback
+# protection) and an `expires` time (freeze protection); the signature's
+# trusted comment repeats the serial. Keys come in generations,
+# `keys/keys-N.json`, each a main key (signs indexes) and a backup key (signs
+# only the next generation, `keys-N.json.backup.minisig`, with the main key's
+# `keys-N.json.main.minisig` beside it for a planned rotation). See
+# docs/indexes.md for the threat model.
+
+INDEX_FIELDS = ("name", "file", "signature", "build", "signer", "keys", "serial", "expires_after", "resign_every",
+                "warn_before", "environment", "deploy", "url", "comment_prefix")
+INDEX_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+DURATION = re.compile(r"([1-9][0-9]*)([hdw])")
+DURATION_UNITS = {"h": 3600, "d": 86400, "w": 7 * 86400}
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+STAMPED = ("serial", "generated", "expires")  # the fields rab writes; the rest is the build's
+KEYS_FILE = re.compile(r"keys-([1-9][0-9]*)\.json")
+KEYS_SCHEMA_VERSION = 1
+# The secret half of the signing key and its password: read from the
+# environment only, kept out of the build's environment, never printed.
+MINISIGN_KEY_ENV = "RAB_MINISIGN_KEY"
+MINISIGN_PASSWORD_ENV = "RAB_MINISIGN_PASSWORD"
+ALERT_MARKER = "<!-- rab-index-alert: {name} -->"
+# A run of the signing workflow that has not started signing: waiting for an
+# environment's approval, or queued behind one that is.
+STALE_RUN_STATES = ("waiting", "pending", "queued", "requested")
+
+
+class IndexProblem(ValueError):
+    """An index, signature or key chain that must not be trusted."""
+
+
+def duration(text):
+    """'30d', '12h' or '2w' as a timedelta."""
+    import datetime
+    found = DURATION.fullmatch(str(text).strip()) if isinstance(text, str) else None
+    if not found:
+        raise ValueError(f"{text!r} is not a duration (a whole number of hours, days or weeks: 12h, 30d, 2w)")
+    return datetime.timedelta(seconds=int(found[1]) * DURATION_UNITS[found[2]])
+
+
+def human(delta):
+    """A timedelta as '6d 3h', '45m' or '-2d 1h' (in the past)."""
+    seconds = int(delta.total_seconds())
+    sign, seconds = ("-" if seconds < 0 else ""), abs(seconds)
+    days, hours, minutes = seconds // 86400, seconds % 86400 // 3600, seconds % 3600 // 60
+    if days:
+        return f"{sign}{days}d {hours}h"
+    return f"{sign}{hours}h {minutes}m" if hours else f"{sign}{minutes}m"
+
+
+def utcnow():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def parse_stamp(text, what):
+    import datetime
+    try:
+        return datetime.datetime.strptime(text, STAMP).replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        raise IndexProblem(f"{what}: {text!r} is not a UTC time like 2026-12-01T21:57:23Z") from None
+
+
+@dataclass(frozen=True)
+class Index:
+    name: str
+    file: str
+    signature: str
+    keys: str
+    build: str = ""
+    signer: str = "minisign"
+    serial: bool = True
+    expires_after: object = None
+    resign_every: object = None
+    warn_before: object = None
+    environment: str = ""
+    deploy: tuple = ()
+    url: str = ""
+    comment_prefix: str = ""
+
+    def index_comment(self, serial):
+        """The signature's trusted comment: `<prefix> index serial=N`."""
+        return f"{self.comment_prefix} index serial={serial}" if self.serial else f"{self.comment_prefix} index"
+
+    def keys_comment(self, generation):
+        """A rotation's trusted comment: `<prefix> keys generation=N`."""
+        return f"{self.comment_prefix} keys generation={generation}"
+
+    @property
+    def signature_url(self):
+        return self.url.rsplit("/", 1)[0] + "/" + PurePosixPath(self.signature).name if self.url else ""
+
+
+def _relative(value):
+    return (isinstance(value, str) and value and not value.startswith("/") and "\\" not in value
+            and ".." not in PurePosixPath(value).parts)
+
+
+def index_errors(data, read=None):
+    """Every way rab.yml's `indexes:` is wrong, as messages ([] when it has none)."""
+    entries = data.get("indexes")
+    if entries is None:
+        return []
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return ["indexes: must be a list of mappings"]
+    sites = data.get("sites")
+    site_names = {s.get("name") for s in sites if isinstance(s, dict)} if isinstance(sites, list) else None
+    errors, names = [], set()
+    for number, entry in enumerate(entries, 1):
+        name = entry.get("name")
+        where = f"indexes: {name}" if isinstance(name, str) else f"indexes: entry {number}"
+        if not isinstance(name, str) or not INDEX_NAME.fullmatch(name):
+            errors.append(f"{where}: name must be lower-case letters, digits and hyphens")
+        elif name in names:
+            errors.append(f"{where}: listed twice")
+        names.add(name)
+        unknown = sorted(set(entry) - set(INDEX_FIELDS))
+        if unknown:
+            errors.append(f"{where}: unknown key{'s' if len(unknown) > 1 else ''} {', '.join(unknown)} "
+                          f"(an index takes {', '.join(INDEX_FIELDS)})")
+        for key in ("file", "keys"):
+            if not _relative(entry.get(key)):
+                errors.append(f"{where}: {key} must be a path relative to the repository root")
+        if "signature" in entry and not _relative(entry["signature"]):
+            errors.append(f"{where}: signature must be a path relative to the repository root")
+        signer = entry.get("signer", "minisign")
+        if signer == "cosign":
+            errors.append(f"{where}: signer cosign is not supported yet (the signer is an adapter, SIGNERS in "
+                          "release.py; minisign is the one there is)")
+        elif signer not in SIGNERS:
+            errors.append(f"{where}: unknown signer {signer!r} (use {', '.join(sorted(SIGNERS))})")
+        for key in ("build", "environment", "comment_prefix"):
+            if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
+                errors.append(f"{where}: {key} must be a non-empty string")
+        if isinstance(entry.get("comment_prefix"), str) and ("\n" in entry["comment_prefix"]
+                                                              or "\r" in entry["comment_prefix"]):
+            errors.append(f"{where}: comment_prefix must be one line")
+        if "serial" in entry and not isinstance(entry["serial"], bool):
+            errors.append(f"{where}: serial must be true or false")
+        times = {}
+        for key, default in (("expires_after", "30d"), ("resign_every", "7d"), ("warn_before", "7d")):
+            try:
+                times[key] = duration(entry.get(key, default))
+            except ValueError as error:
+                errors.append(f"{where}: {key}: {error}")
+        if len(times) == 3:
+            import datetime
+            if not datetime.timedelta(hours=1) <= times["expires_after"] <= datetime.timedelta(days=365):
+                errors.append(f"{where}: expires_after must be between 1h and 365d")
+            elif times["resign_every"] + times["warn_before"] >= times["expires_after"]:
+                errors.append(f"{where}: resign_every ({entry.get('resign_every', '7d')}) plus warn_before "
+                              f"({entry.get('warn_before', '7d')}) must be less than expires_after "
+                              f"({entry.get('expires_after', '30d')}), or every index would be in the alert window "
+                              "before it is re-signed")
+        url = entry.get("url")
+        if url is not None and (not isinstance(url, str) or not re.fullmatch(r"https://[^\s/]+/\S*", url)
+                                or url.endswith("/")):
+            errors.append(f"{where}: url must be the https:// URL the index is served at")
+        deploy = entry.get("deploy", [])
+        if not isinstance(deploy, list) or not all(isinstance(d, str) for d in deploy):
+            errors.append(f"{where}: deploy must be a list of site names")
+        elif deploy and site_names is None:
+            errors.append(f"{where}: deploy names {', '.join(deploy)}, but {CONFIG} has no sites:")
+        else:
+            for site in deploy:
+                if site not in site_names:
+                    errors.append(f"{where}: deploy names site {site!r}, which sites: does not list")
+        if read is not None and _relative(entry.get("keys")) and (signer in SIGNERS):
+            try:
+                read(f"{entry['keys'].rstrip('/')}/keys-1.json")
+            except (OSError, KeyError, subprocess.CalledProcessError):
+                errors.append(f"{where}: {entry['keys'].rstrip('/')}/keys-1.json is missing (the first key "
+                              "generation, which clients trust as the root)")
+    return errors
+
+
+def indexes_of(data):
+    """rab.yml's `indexes:` as Index objects; ValueError when they are wrong."""
+    if errors := index_errors(data):
+        raise ValueError("\n".join(errors))
+    found = []
+    for entry in data.get("indexes") or []:
+        found.append(Index(
+            name=entry["name"], file=entry["file"], signature=entry.get("signature", entry["file"] + ".minisig"),
+            keys=entry["keys"].rstrip("/"), build=entry.get("build", ""), signer=entry.get("signer", "minisign"),
+            serial=entry.get("serial", True), expires_after=duration(entry.get("expires_after", "30d")),
+            resign_every=duration(entry.get("resign_every", "7d")), warn_before=duration(entry.get("warn_before", "7d")),
+            environment=entry.get("environment", ""), deploy=tuple(entry.get("deploy", ())), url=entry.get("url", ""),
+            comment_prefix=entry.get("comment_prefix", entry["name"])))
+    return found
+
+
+def config_data(read):
+    """rab.yml as a mapping, or None when it cannot be read (load says why)."""
+    try:
+        return parse_config(read_config(read)[1])
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError):
+        return None
+
+
+def without_packages(data):
+    """A rab.yml with no packages, only indexes (or sites): valid, and only those are checked."""
+    return bool(data) and not data.get("packages") and bool(data.get("indexes") or data.get("sites"))
+
+
+def pick_index(indexes, name):
+    if not indexes:
+        raise ValueError(f"{CONFIG} declares no indexes")
+    if name is None:
+        if len(indexes) > 1:
+            raise ValueError(f"{CONFIG} declares {len(indexes)} indexes: name one with --name "
+                             f"({', '.join(i.name for i in indexes)})")
+        return indexes[0]
+    for index in indexes:
+        if index.name == name:
+            return index
+    raise ValueError(f"{CONFIG} declares no index {name!r} (it has {', '.join(i.name for i in indexes)})")
+
+
+# Ed25519 (RFC 8032), verification only, so that checking a signature needs
+# nothing installed. Signing is the signer's job (the minisign binary).
+
+_P = 2 ** 255 - 19
+_Q = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _ed_add(a, b):
+    x = (a[1] - a[0]) * (b[1] - b[0]) % _P
+    y = (a[1] + a[0]) * (b[1] + b[0]) % _P
+    c = 2 * a[3] * b[3] * _D % _P
+    d = 2 * a[2] * b[2] % _P
+    e, f, g, h = y - x, d - c, d + c, y + x
+    return e * f % _P, g * h % _P, f * g % _P, e * h % _P
+
+
+def _ed_mul(scalar, point):
+    result = (0, 1, 1, 0)
+    while scalar:
+        if scalar & 1:
+            result = _ed_add(result, point)
+        point = _ed_add(point, point)
+        scalar >>= 1
+    return result
+
+
+def _ed_x(y, sign):
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P)
+    if x2 % _P == 0:
+        return None if sign else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _SQRT_M1 % _P
+    if (x * x - x2) % _P:
+        return None
+    return _P - x if (x & 1) != sign else x
+
+
+_G_Y = 4 * pow(5, _P - 2, _P) % _P
+_G = (_ed_x(_G_Y, 0), _G_Y, 1, _ed_x(_G_Y, 0) * _G_Y % _P)
+
+
+def _ed_point(encoded):
+    y = int.from_bytes(encoded, "little")
+    sign, y = y >> 255, y & ((1 << 255) - 1)
+    x = _ed_x(y, sign)
+    return None if x is None else (x, y, 1, x * y % _P)
+
+
+def _ed_equal(a, b):
+    return (a[0] * b[2] - b[0] * a[2]) % _P == 0 and (a[1] * b[2] - b[1] * a[2]) % _P == 0
+
+
+def ed25519_verify(public, message, signature):
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    point, r = _ed_point(public), _ed_point(signature[:32])
+    s = int.from_bytes(signature[32:], "little")
+    if point is None or r is None or s >= _Q:
+        return False
+    h = int.from_bytes(hashlib.sha512(signature[:32] + public + message).digest(), "little") % _Q
+    return _ed_equal(_ed_mul(s, _G), _ed_add(r, _ed_mul(h, point)))
+
+
+# minisign's formats: a public key is base64 of "Ed", the 8-byte key number
+# and the 32-byte key; a signature file is an untrusted comment, base64 of
+# "ED" (the message pre-hashed with BLAKE2b-512), the key number and the
+# signature, the trusted comment, and base64 of the signature over the first
+# signature and the trusted comment. A key id prints as minisign prints it:
+# the key number as a little-endian integer, 16 upper-case hex digits.
+
+def key_id(number):
+    return number[::-1].hex().upper()
+
+
+def minisign_public(text):
+    """(key id, 32-byte key) of a minisign public key: its base64 line, or a whole .pub file."""
+    lines = [line.strip() for line in str(text).replace("\r", "").split("\n")]
+    lines = [line for line in lines if line and not line.startswith("untrusted comment:")]
+    try:
+        raw = base64.b64decode(lines[0], validate=True) if len(lines) == 1 else b""
+    except ValueError:
+        raw = b""
+    if len(raw) != 42 or raw[:2] != b"Ed":
+        raise IndexProblem("not a minisign public key (one base64 line of 56 characters, starting RW)")
+    return key_id(raw[2:10]), raw[10:]
+
+
+def minisign_signature(text):
+    """{key_id, signature, comment, global} of a .minisig file's text."""
+    lines = str(text).replace("\r", "").split("\n")
+    if len(lines) < 4 or not lines[0].startswith("untrusted comment:") \
+            or not lines[2].startswith("trusted comment: "):
+        raise IndexProblem("not a minisign signature (untrusted comment, signature, trusted comment, "
+                           "global signature)")
+    try:
+        raw, overall = base64.b64decode(lines[1], validate=True), base64.b64decode(lines[3], validate=True)
+    except ValueError:
+        raise IndexProblem("not a minisign signature: a signature line is not base64") from None
+    if len(raw) != 74 or len(overall) != 64:
+        raise IndexProblem("not a minisign signature: wrong length")
+    if raw[:2] != b"ED":
+        raise IndexProblem("the signature uses minisign's legacy unhashed algorithm (Ed); sign with a current "
+                           "minisign, which pre-hashes (ED)")
+    return {"key_id": key_id(raw[2:10]), "signature": raw[10:], "comment": lines[2][len("trusted comment: "):],
+            "global": overall}
+
+
+def minisign_verify(public, data, signature_text, comment=None):
+    """Check a .minisig over `data` by the public key `public` (base64), and,
+    when given, its trusted comment. Returns the trusted comment."""
+    want, key = minisign_public(public)
+    parsed = minisign_signature(signature_text)
+    if parsed["key_id"] != want:
+        raise IndexProblem(f"signed by key {parsed['key_id']}, not by {want}")
+    if not ed25519_verify(key, hashlib.blake2b(data, digest_size=64).digest(), parsed["signature"]):
+        raise IndexProblem(f"the signature by {want} does not match the file")
+    if not ed25519_verify(key, parsed["signature"] + parsed["comment"].encode("utf-8"), parsed["global"]):
+        raise IndexProblem(f"the trusted comment is not signed by {want}")
+    if comment is not None and parsed["comment"] != comment:
+        raise IndexProblem(f"the trusted comment is {parsed['comment']!r}, not {comment!r}")
+    return parsed["comment"]
+
+
+# The key chain
+
+@dataclass(frozen=True)
+class KeyGeneration:
+    generation: int
+    main: tuple    # (id, base64 public key)
+    backup: tuple
+    revoked: tuple
+    accepted: str  # "root", "planned" or "main key replaced"
+
+
+def keys_document(text, where):
+    """A keys-N.json document, checked as the client checks it."""
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        raise IndexProblem(f"{where}: not JSON ({error})") from None
+    if not isinstance(data, dict):
+        raise IndexProblem(f"{where}: not a JSON object")
+    if data.get("schema_version") != KEYS_SCHEMA_VERSION:
+        raise IndexProblem(f"{where}: schema_version must be {KEYS_SCHEMA_VERSION}")
+    generation = data.get("generation")
+    if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
+        raise IndexProblem(f"{where}: generation must be a positive integer")
+    keys = {}
+    for which in ("main", "backup"):
+        entry = data.get(which)
+        if not isinstance(entry, dict) or not isinstance(entry.get("public_key"), str):
+            raise IndexProblem(f"{where}: {which}.public_key is missing")
+        try:
+            own, _ = minisign_public(entry["public_key"])
+        except IndexProblem as error:
+            raise IndexProblem(f"{where}: {which}: {error}") from None
+        declared = entry.get("id")
+        if not isinstance(declared, str) or not re.fullmatch(r"[0-9A-Fa-f]{16}", declared):
+            raise IndexProblem(f"{where}: {which}.id must be 16 hex digits")
+        if declared.upper() != own:
+            raise IndexProblem(f"{where}: {which}.id is {declared}, but the key's own id is {own}")
+        keys[which] = (own, entry["public_key"])
+    if keys["main"][0] == keys["backup"][0]:
+        raise IndexProblem(f"{where}: the main and backup keys are the same key")
+    revoked = data.get("revoked", [])
+    if not isinstance(revoked, list) or not all(isinstance(r, str) and re.fullmatch(r"[0-9A-Fa-f]{16}", r)
+                                                for r in revoked):
+        raise IndexProblem(f"{where}: revoked must be a list of 16-hex-digit key ids")
+    revoked = tuple(r.upper() for r in revoked)
+    for which in ("main", "backup"):
+        if keys[which][0] in revoked:
+            raise IndexProblem(f"{where}: revoked: {keys[which][0]} is one of this generation's keys")
+    return generation, keys["main"], keys["backup"], revoked
+
+
+def key_chain(index, base):
+    """Every generation in `keys/`, each accepted against the one before as the
+    client accepts it: generation 1 is the root (clients have it compiled in);
+    N+1 is signed by N's backup key, and by N's main key too unless it revokes
+    N's main key (a lost or leaked main key), keeping the backup key."""
+    directory = Path(base) / index.keys
+    numbers = sorted(int(m[1]) for p in directory.glob("keys-*.json") if (m := KEYS_FILE.fullmatch(p.name)))
+    if not numbers:
+        raise IndexProblem(f"{index.keys}/ has no keys-1.json")
+    if numbers != list(range(1, len(numbers) + 1)):
+        raise IndexProblem(f"{index.keys}/ has generations {numbers}: they must run 1, 2, 3 ... with no gap")
+    chain = []
+    for number in numbers:
+        name = f"{index.keys}/keys-{number}.json"
+        data = (directory / f"keys-{number}.json").read_bytes()
+        generation, main, backup, revoked = keys_document(data, name)
+        if generation != number:
+            raise IndexProblem(f"{name}: generation is {generation}, not {number}")
+        if number == 1:
+            chain.append(KeyGeneration(1, main, backup, revoked, "root"))
+            continue
+        before, comment = chain[-1], index.keys_comment(number)
+        signatures = {which: directory / f"keys-{number}.json.{which}.minisig" for which in ("main", "backup")}
+        if not signatures["backup"].is_file():
+            raise IndexProblem(f"{name}.backup.minisig is missing: generation {number - 1}'s backup key signs "
+                               "every rotation")
+        try:
+            minisign_verify(before.backup[1], data, signatures["backup"].read_text(encoding="utf-8"), comment)
+        except IndexProblem as error:
+            raise IndexProblem(f"{name}.backup.minisig: {error}") from None
+        if signatures["main"].is_file():
+            try:
+                minisign_verify(before.main[1], data, signatures["main"].read_text(encoding="utf-8"), comment)
+            except IndexProblem as error:
+                raise IndexProblem(f"{name}.main.minisig: {error}") from None
+        carried = revoked + tuple(r for r in before.revoked if r not in revoked)
+        for which, key in (("main", main), ("backup", backup)):
+            if key[0] in carried:
+                raise IndexProblem(f"{name}: its {which} key {key[0]} was revoked; a revoked key never comes back")
+        if signatures["main"].is_file():
+            accepted = "planned"
+        else:
+            if before.main[0] not in carried or main[0] == before.main[0]:
+                raise IndexProblem(f"{name}.main.minisig is missing: without generation {number - 1}'s main key, "
+                                   f"generation {number} must revoke it ({before.main[0]}) and replace it")
+            if backup[0] != before.backup[0]:
+                raise IndexProblem(f"{name}: the backup key cannot be replaced without the main key's signature")
+            accepted = "main key replaced"
+        chain.append(KeyGeneration(number, main, backup, carried, accepted))
+    return chain
+
+
+# The index itself
+
+def index_document(data, index, where):
+    try:
+        document = json.loads(data)
+    except ValueError as error:
+        raise IndexProblem(f"{where}: not JSON ({error})") from None
+    if not isinstance(document, dict):
+        raise IndexProblem(f"{where}: not a JSON object")
+    if index.serial:
+        serial = document.get("serial")
+        if not isinstance(serial, int) or isinstance(serial, bool) or serial < 1:
+            raise IndexProblem(f"{where}: serial is not a positive integer")
+    generated = parse_stamp(document.get("generated"), f"{where}: generated")
+    expires = parse_stamp(document.get("expires"), f"{where}: expires")
+    if expires <= generated:
+        raise IndexProblem(f"{where}: expires is not after generated")
+    return document, generated, expires
+
+
+def index_state(index, base, data=None, signature=None, now=None, chain=None, where=None):
+    """Verify an index (the committed one, or `data` and `signature` as
+    served) against the newest key generation's main key, as the client
+    does. Returns what it found; raises IndexProblem when it must not be
+    trusted. Expiry is reported (`expired`, `left`), not raised."""
+    base = Path(base)
+    where = where or index.file
+    chain = chain or key_chain(index, base)
+    newest = chain[-1]
+    if data is None:
+        path = base / index.file
+        if not path.is_file():
+            raise IndexProblem(f"{index.file} does not exist yet: sign it (release.py index sign)")
+        data = path.read_bytes()
+    if signature is None:
+        path = base / index.signature
+        if not path.is_file():
+            raise IndexProblem(f"{index.signature} does not exist: sign the index (release.py index sign)")
+        signature = path.read_text(encoding="utf-8")
+    if isinstance(signature, bytes):
+        signature = signature.decode("utf-8", errors="replace")
+    signer = minisign_signature(signature)["key_id"]
+    if signer in newest.revoked:
+        raise IndexProblem(f"{where} is signed by {signer}, a revoked key")
+    if signer != newest.main[0]:
+        older = [g.generation for g in chain if g.main[0] == signer]
+        hint = (f": generation {older[0]}'s main key; generation {newest.generation} is newer, so sign again "
+                "with its main key" if older else "")
+        raise IndexProblem(f"{where} is signed by {signer}, not by generation {newest.generation}'s main key "
+                           f"{newest.main[0]}{hint}")
+    try:
+        comment = minisign_verify(newest.main[1], data, signature)
+    except IndexProblem as error:
+        raise IndexProblem(f"{where}: {error}") from None
+    document, generated, expires = index_document(data, index, where)
+    if comment != index.index_comment(document.get("serial")):
+        raise IndexProblem(f"{where}: the trusted comment is {comment!r}, but the index says "
+                           f"{index.index_comment(document.get('serial'))!r}")
+    now = now or utcnow()
+    return {"serial": document.get("serial"), "generated": generated, "expires": expires, "left": expires - now,
+            "age": now - generated, "expired": now >= expires, "key_id": signer,
+            "generation": newest.generation, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def describe_state(index, state):
+    serial = f"serial {state['serial']}, " if index.serial else ""
+    when = (f"EXPIRED {human(-state['left'])} ago" if state["expired"] else f"expires in {human(state['left'])}")
+    return (f"{index.name}: {serial}signed {state['generated'].strftime(STAMP)} by {state['key_id']} "
+            f"(generation {state['generation']}'s main key), {when} ({state['expires'].strftime(STAMP)})")
+
+
+def stamped(document, index, serial, now):
+    """The built document with rab's fields set: `serial` (when the index has
+    one), `generated` and `expires`. Fields the build wrote keep their place;
+    missing ones go after `schema_version` (else first), as the marketplace's
+    index has them."""
+    fields = {"generated": now.strftime(STAMP), "expires": (now + index.expires_after).strftime(STAMP)}
+    if index.serial:
+        fields = {"serial": serial, **fields}
+    missing = {k: v for k, v in fields.items() if k not in document}
+    result = {} if "schema_version" in document else dict(missing)
+    for key, value in document.items():
+        result[key] = fields.get(key, value)
+        if key == "schema_version":
+            result.update(missing)
+    return result
+
+
+def index_bytes(document):
+    """An index as written: two-space JSON and a newline (the marketplace's format)."""
+    return (json.dumps(document, indent=2) + "\n").encode("utf-8")
+
+
+def content_of(document):
+    return {k: v for k, v in document.items() if k not in STAMPED}
+
+
+def secretless_env():
+    return {k: v for k, v in os.environ.items() if k not in (MINISIGN_KEY_ENV, MINISIGN_PASSWORD_ENV)}
+
+
+def run_build(index, base, runner=None):
+    """The index's `build` command, in bash at the repository root, without the
+    signing secrets in its environment."""
+    print(f"$ {index.build}", flush=True)
+    (runner or subprocess.run)(bash_command(index.build), cwd=base, env=secretless_env(), check=True)
+
+
+class MinisignSigner:
+    """Signs with the minisign binary. The secret key (the text of the
+    minisign `.key` file) and its password come from the environment only:
+    RAB_MINISIGN_KEY and RAB_MINISIGN_PASSWORD. The key, which minisign keeps
+    encrypted with the password, is written for minisign's -s to a private
+    temporary file that is removed at once; a key that is not encrypted is
+    refused. The password goes to minisign on standard input. Neither is ever
+    printed: an error describes only the key's shape."""
+
+    name = "minisign"
+
+    def __init__(self, env=None, runner=None, tool="minisign"):
+        env = os.environ if env is None else env
+        self._key, self._password = env.get(MINISIGN_KEY_ENV, ""), env.get(MINISIGN_PASSWORD_ENV, "")
+        self._runner, self._tool = runner or subprocess.run, tool
+
+    def secret_key(self):
+        """The key as minisign reads it (an untrusted comment and the base64
+        line), from a paste that may have CRs, blank lines or no comment."""
+        lines = [line.strip() for line in self._key.replace("\r", "").split("\n")]
+        lines = [line for line in lines if line]
+        if not lines:
+            raise RuntimeError(f"{MINISIGN_KEY_ENV} is not set: the signing job needs the main key's secret half "
+                               "(the whole minisign .key file) in it, from the protected environment's secret")
+        comment = next((line for line in lines if line.startswith("untrusted comment:")), None)
+        body = [line for line in lines if not line.startswith("untrusted comment:")]
+        shape = (f"{len(lines)} non-empty line(s), comment line {'present' if comment else 'missing'}, "
+                 f"{len(body)} key line(s) of {[len(line) for line in body]} characters")
+        raw = b""
+        if len(body) == 1 and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", body[0]):
+            try:
+                raw = base64.b64decode(body[0], validate=True)
+            except ValueError:
+                raw = b""
+        # A secret key is 158 bytes (212 base64 characters); a public key, 42.
+        if len(raw) != 158 or raw[:2] != b"Ed":
+            raise RuntimeError(f"{MINISIGN_KEY_ENV} is not a minisign secret key: {shape}. Paste the whole .key "
+                               "file (an untrusted comment line, then one base64 line of 212 characters), not "
+                               "the .pub file")
+        if raw[2:4] != b"Sc":
+            raise RuntimeError(f"{MINISIGN_KEY_ENV} is a minisign secret key that is not encrypted with a "
+                               "password; rab does not write an unencrypted key to disk. Encrypt it "
+                               "(minisign -C) or make a new one with a password")
+        if not self._password:
+            raise RuntimeError(f"{MINISIGN_PASSWORD_ENV} is not set: the key is encrypted with a password")
+        return (comment or "untrusted comment: minisign encrypted secret key") + "\n" + body[0] + "\n"
+
+    def sign(self, path, signature, comment):
+        key = self.secret_key()
+        if not shutil.which(self._tool) and self._runner is subprocess.run:
+            raise RuntimeError(f"{self._tool} is not installed (apt-get install minisign; brew install minisign)")
+        scratch = os.environ.get("RUNNER_TEMP") or None
+        with tempfile.TemporaryDirectory(prefix="rab-sign-", dir=scratch) as directory:
+            os.chmod(directory, 0o700)
+            secret = os.path.join(directory, "main.key")
+            handle = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(handle, "w", encoding="ascii") as out:
+                    out.write(key)
+                result = self._runner([self._tool, "-S", "-s", secret, "-m", str(path), "-x", str(signature),
+                                       "-t", comment], input=self._password.rstrip("\r\n") + "\n",
+                                      capture_output=True, text=True, env=secretless_env())
+            finally:
+                os.unlink(secret)
+        if result.returncode != 0:
+            said = " ".join((result.stderr or "").replace(self._password, "***").split())[-300:] \
+                if self._password else ""
+            raise RuntimeError(f"minisign could not sign {path} (exit {result.returncode}): {said or 'no output'}. "
+                               "Is the password the key's?")
+
+
+SIGNERS = {"minisign": MinisignSigner}
+
+
+def next_serial(path, signature, index):
+    """One above the committed index's serial; 1 when it has never been signed."""
+    if not index.serial:
+        return None
+    if not path.is_file():
+        return 1
+    try:
+        old = json.loads(path.read_bytes()).get("serial")
+    except (ValueError, AttributeError):
+        raise ValueError(f"{index.file}: the committed index is not a JSON object") from None
+    if old is None and not signature.is_file():
+        return 1  # built, never signed
+    if not isinstance(old, int) or isinstance(old, bool) or old < 1:
+        raise ValueError(f"{index.file}: serial is not a positive integer")
+    return old + 1
+
+
+def index_sign(index, base, signer, now=None, runner=None):
+    """Build the index (its `build`, if any), set the next serial, `generated`
+    and `expires`, sign it, and verify the signature with the newest key
+    generation's main key. On any failure the committed files are put back.
+    Returns the new state."""
+    base = Path(base)
+    now = now or utcnow()
+    path, signature = base / index.file, base / index.signature
+    chain = key_chain(index, base)  # a broken chain fails before anything is built or signed
+    saved = {p: p.read_bytes() if p.is_file() else None for p in (path, signature)}
+    try:
+        serial = next_serial(path, signature, index)
+        if index.build:
+            run_build(index, base, runner)
+        if not path.is_file():
+            raise ValueError(f"{index.file} does not exist" + (f" after `{index.build}`" if index.build else
+                                                               ": give the index a build command, or write it"))
+        try:
+            document = json.loads(path.read_bytes())
+        except ValueError as error:
+            raise ValueError(f"{index.file}: not JSON ({error})") from None
+        if not isinstance(document, dict):
+            raise ValueError(f"{index.file}: not a JSON object")
+        path.write_bytes(index_bytes(stamped(document, index, serial, now)))
+        signer.sign(path, signature, index.index_comment(serial))
+        try:
+            state = index_state(index, base, now=now, chain=chain)
+        except IndexProblem as error:
+            raise RuntimeError(f"the new signature does not verify: {error}. If the keys were rotated, the "
+                               "signing secret must be the newest generation's main key") from None
+        if state["serial"] != serial:
+            raise RuntimeError(f"signed serial {state['serial']}, expected {serial}")
+        return state
+    except BaseException:
+        for file, data in saved.items():
+            if data is None:
+                file.unlink(missing_ok=True)
+            else:
+                file.write_bytes(data)
+        raise
+
+
+def index_due(index, base, now=None, runner=None, build=True):
+    """(due, why): whether the index needs signing now. Due when it is
+    unsigned, does not verify, is within `warn_before` of expiring, is older
+    than `resign_every`, or (with `build`) when its build changes it."""
+    base = Path(base)
+    now = now or utcnow()
+    try:
+        state = index_state(index, base, now=now)
+    except IndexProblem as error:
+        return True, f"it does not verify: {error}"
+    if state["expired"]:
+        return True, f"it expired {human(-state['left'])} ago"
+    if state["left"] <= index.warn_before:
+        return True, f"it expires in {human(state['left'])}, within warn_before"
+    if build and index.build:
+        path = base / index.file
+        before = path.read_bytes()
+        try:
+            run_build(index, base, runner)
+            built = json.loads(path.read_bytes())
+        except ValueError as error:
+            raise ValueError(f"{index.file} after `{index.build}`: not JSON ({error})") from None
+        finally:
+            path.write_bytes(before)
+        if not isinstance(built, dict) or content_of(built) != content_of(json.loads(before)):
+            return True, "its build changes it (the listings changed)"
+    if state["age"] >= index.resign_every:
+        return True, f"it was signed {human(state['age'])} ago; it is re-signed every {human(index.resign_every)}"
+    return False, (f"serial {state['serial']} signed {human(state['age'])} ago, expires in {human(state['left'])}; "
+                   f"next re-sign in {human(index.resign_every - state['age'])}")
+
+
+def index_rotate(index, base, main_pub, backup_pub=None, revoke_main=False):
+    """Write keys-(N+1).json for a new generation, and return (path, the
+    instructions for signing it). Touches no private key."""
+    base = Path(base)
+    numbers = [int(m[1]) for p in (base / index.keys).glob("keys-*.json") if (m := KEYS_FILE.fullmatch(p.name))]
+    newest = max(numbers, default=0)
+    if newest > 1 and not (base / index.keys / f"keys-{newest}.json.backup.minisig").is_file():
+        raise ValueError(f"{index.keys}/keys-{newest}.json already exists and is not signed yet: sign it as "
+                         "`index rotate` said, or delete it to start again")
+    try:
+        chain = key_chain(index, base)
+    except IndexProblem as error:
+        raise ValueError(f"the key chain does not verify, so no generation can follow it: {error}") from None
+    current = chain[-1]
+    number = current.generation + 1
+    path = base / index.keys / f"keys-{number}.json"
+
+    def public(text, what):
+        candidate = Path(text)
+        if not text.startswith("RW") and candidate.is_file():
+            text = candidate.read_text(encoding="utf-8")
+        try:
+            own, _ = minisign_public(text)
+        except IndexProblem as error:
+            raise ValueError(f"{what}: {error}") from None
+        line = next(line.strip() for line in text.replace("\r", "").split("\n")
+                    if line.strip() and not line.startswith("untrusted comment:"))
+        return own, line
+
+    main = public(main_pub, "--main-pub")
+    backup = public(backup_pub, "--backup-pub") if backup_pub else current.backup
+    revoked = list(current.revoked)
+    if revoke_main:
+        if main[0] == current.main[0]:
+            raise ValueError("--revoke-main needs a new main key (--main-pub): the old one is revoked")
+        if backup[0] != current.backup[0]:
+            raise ValueError("a rotation that revokes the main key keeps the backup key: it is the only key that "
+                             "signs it, and the backup key cannot be replaced without the main key")
+        revoked.append(current.main[0])
+    elif main[0] == current.main[0] and backup[0] == current.backup[0]:
+        raise ValueError("the new generation has the same keys as generation "
+                         f"{current.generation}: give a new --main-pub (and --backup-pub to replace that too)")
+    if main[0] == backup[0]:
+        raise ValueError("the main and backup keys must differ")
+    for what, key in (("main", main), ("backup", backup)):
+        if key[0] in revoked:
+            raise ValueError(f"the new {what} key {key[0]} was revoked; a revoked key never comes back")
+    document = {"schema_version": KEYS_SCHEMA_VERSION, "generation": number,
+                "main": {"id": main[0], "public_key": main[1]},
+                "backup": {"id": backup[0], "public_key": backup[1]}, "revoked": revoked}
+    keys_document(json.dumps(document), path.name)  # what the client will check
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    relative = f"{index.keys}/keys-{number}.json"
+    comment = index.keys_comment(number)
+    lines = [f"wrote {relative}: generation {number}, main {main[0]}, backup {backup[0]}"
+             + (f", revoking {current.main[0]}" if revoke_main else ""), "",
+             f"Sign it offline, with generation {current.generation}'s keys "
+             f"(main {current.main[0]}, backup {current.backup[0]}):", ""]
+    if not revoke_main:
+        lines.append(f"  minisign -S -s main.key -m {relative} -x {relative}.main.minisig -t \"{comment}\"")
+    lines += [f"  minisign -S -s backup.key -m {relative} -x {relative}.backup.minisig -t \"{comment}\"", "",
+              f"Then: python3 .github/rab/scripts/release.py index check --name {index.name}",
+              f"commit {relative} and its signature{'s' if not revoke_main else ''} together, and replace the "
+              f"signing environment{' ' + repr(index.environment) if index.environment else ''}'s "
+              f"{MINISIGN_KEY_ENV} and {MINISIGN_PASSWORD_ENV} secrets with the new main key's before the next "
+              "signing run: a run with the old key fails its verification and changes nothing.",
+              "Clients accept the new generation the next time they fetch the keys; the index re-signed by the new "
+              "main key verifies only for clients that have it."]
+    return path, lines
+
+
+def index_deploy(index, base, deploy=None):
+    """Deploy the sites an index names in `deploy:`, once it is signed,
+    through SITE_DEPLOY. Returns a line per site."""
+    deploy = deploy or SITE_DEPLOY
+    lines = []
+    for name in index.deploy:
+        lines += deploy(name, base)
+    return lines
+
+
+def deploy_index_site(name, base):
+    """SITE_DEPLOY: deploy rab.yml's site `name` with `deploy_site` (the
+    `sites:` support), each target in turn, built, rendered, deployed and
+    verified (its `verify:` files fetched back). A GitHub Pages target is not
+    deployed here: Pages deploys only from a workflow, with an OIDC token
+    (the deploy-site action), so its own Pages workflow publishes the signed
+    commit once it lands on the branch. Returns a line per target."""
+    base = Path(base)
+    site = find_site(files_on_disk(base), name)
+    lines = []
+    for target in site.targets:
+        label = f"site {site.name} ({target_name(target)})"
+        if target["kind"] == "github-pages":
+            lines.append(f"{label}: GitHub Pages deploys from its own workflow (the deploy-site action) when the "
+                         "signed index reaches the branch; not deployed here")
+            continue
+        served = deploy_site(site, target, base)
+        lines.append(f"{label}: deployed, served at {served}")
+    return lines
+
+
+# The site deploy an index's `deploy:` calls: a function (site name,
+# repository root) -> lines to print; tests replace it.
+SITE_DEPLOY = deploy_index_site
+
+
+def index_fetch(url):
+    """The bytes served at an https:// URL, asking caches for a fresh copy."""
+    if not url.startswith("https://"):
+        raise ValueError(f"{url}: only https:// URLs are fetched")
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+    with urlopen(request, timeout=60) as response:
+        return response.read()
+
+
+def live_state(index, base, fetch=index_fetch, now=None):
+    """(state or None, problem or None) of the index the site serves."""
+    if not index.url:
+        raise ValueError(f"{index.name}: give the index a `url:` (where it is served) to check the live index")
+    try:
+        data, signature = fetch(index.url), fetch(index.signature_url)
+    except (OSError, ValueError) as error:  # URLError and HTTPError are OSErrors
+        return None, f"could not fetch {index.url} or its signature: {error}"
+    try:
+        state = index_state(index, base, data=data, signature=signature, now=now, where=index.url)
+    except IndexProblem as error:
+        return None, f"it does not verify: {error}"
+    return state, (f"it expired {human(-state['left'])} ago" if state["expired"] else None)
+
+
+class IndexGitHub(EstateGitHub):
+    """The GitHub REST API, answering (status, JSON) for every call so that a
+    refusal can be told apart. Tests replace it with recorded responses."""
+
+    def call(self, method, path, body=None):
+        status, _, out = self._request(method, path, body)
+        try:
+            data = json.loads(out) if out.strip() else {}
+        except ValueError:
+            data = {"message": out[:200].decode(errors="replace")}
+        return status, data
+
+
+def api_message(data):
+    return (data.get("message") if isinstance(data, dict) else "") or ""
+
+
+def cancel_stale(gh, repo, run_id):
+    """Cancel the runs of this run's workflow that are older than it and have
+    not started signing (waiting for the environment's approval, or queued),
+    so one forgotten approval cannot block every later re-sign. Returns
+    (cancelled, refused, lines): refused runs could not be cancelled with this
+    token, and the lines say how to fix it."""
+    status, run = gh.call("GET", f"repos/{repo}/actions/runs/{run_id}")
+    if status != 200:
+        raise RuntimeError(f"cannot read this run ({repo} run {run_id}): HTTP {status} {api_message(run)}".rstrip())
+    workflow = run["workflow_id"]
+    stale = {}
+    for state in STALE_RUN_STATES:
+        page = 1
+        while True:
+            status, found = gh.call("GET", f"repos/{repo}/actions/workflows/{workflow}/runs"
+                                           f"?status={state}&per_page=100&page={page}")
+            if status != 200:
+                raise RuntimeError(f"cannot list {state} runs of workflow {workflow}: HTTP {status} "
+                                   f"{api_message(found)}".rstrip())
+            runs = found.get("workflow_runs") or []
+            for other in runs:
+                if other["id"] < run["id"]:
+                    stale[other["id"]] = other
+            if len(runs) < 100:
+                break
+            page += 1
+    cancelled, refused, lines = [], [], []
+    for other_id in sorted(stale):
+        other = stale[other_id]
+        label = (f"run {other_id} ({other.get('status')}, {other.get('event')}, started {other.get('created_at')}, "
+                 f"{other.get('html_url', '')})")
+        status, answer = gh.call("POST", f"repos/{repo}/actions/runs/{other_id}/cancel")
+        if status in (200, 202):
+            cancelled.append(other_id)
+            lines.append(f"cancelled {label}")
+        elif status == 409:
+            lines.append(f"{label} finished meanwhile")
+        elif status in (401, 403, 404):
+            refused.append(other_id)
+            lines.append(f"could not cancel {label}: HTTP {status} {api_message(answer)}".rstrip())
+        else:
+            raise RuntimeError(f"cancelling {label}: HTTP {status} {api_message(answer)}".rstrip())
+    if refused:
+        lines.append(f"{len(refused)} older run(s) still wait and will hold this one back: this job's token "
+                     "cannot cancel runs. Give the job `permissions: actions: write`, or cancel them in the "
+                     "Actions tab.")
+    if not stale:
+        lines.append(f"no older run of this workflow is waiting or queued (this is run {run['id']})")
+    return cancelled, refused, lines
+
+
+def alert_issue(gh, repo, index):
+    """The open alert issue for an index (found by its marker), or None."""
+    marker = ALERT_MARKER.format(name=index.name)
+    page = 1
+    while True:
+        status, issues = gh.call("GET", f"repos/{repo}/issues?state=open&per_page=100&page={page}")
+        if status != 200:
+            raise RuntimeError(f"cannot list {repo}'s issues: HTTP {status} {api_message(issues)}".rstrip())
+        for issue in issues:
+            if "pull_request" not in issue and marker in (issue.get("body") or ""):
+                return issue
+        if len(issues) < 100:
+            return None
+        page += 1
+
+
+def alert_text(index, state, problem, committed):
+    """(title, body) of the alert issue."""
+    if problem:
+        short = ("it cannot be fetched" if problem.startswith("could not fetch") else
+                 "it does not verify" if problem.startswith("it does not verify") else problem)
+        title = f"Signed index {index.name}: {short}"
+    else:
+        title = f"Signed index {index.name} expires in {human(state['left'])}"
+    lines = [ALERT_MARKER.format(name=index.name), "",
+             f"The index served at {index.url} needs attention.", ""]
+    if problem:
+        lines.append(f"**Problem:** {problem}")
+    if state:
+        lines += [f"- serial: {state['serial']}" if index.serial else "- (no serial)",
+                  f"- signed: {state['generated'].strftime(STAMP)} by {state['key_id']}",
+                  f"- expires: {state['expires'].strftime(STAMP)} "
+                  f"({'expired' if state['expired'] else 'in ' + human(state['left'])}; this alert opens "
+                  f"{human(index.warn_before)} before)"]
+    if committed:
+        lines.append(f"- committed index: {committed}")
+    lines += ["", "Clients refuse an expired index. To fix it:", "",
+              f"1. Run the signing workflow (Actions, workflow_dispatch) and approve its run in the "
+              f"`{index.environment or 'signing'}` environment; cancel older runs still waiting for approval.",
+              "2. Check that the site serves the new index (the site's deploy ran).",
+              "3. If the signature does not verify, see the threat model in rab's docs (indexes.md): a key "
+              "rotation, a revoked key or a wrong secret.", "",
+              "This issue is opened and updated by `release.py index alert` and closed by it once a fresh index "
+              "is live."]
+    return title, "\n".join(lines) + "\n"
+
+
+def index_alert(index, base, gh, repo, fetch=index_fetch, now=None):
+    """Open, update or close the index's one alert issue from the live
+    index. Returns (action, problem): action is opened, updated, unchanged,
+    closed or ok; problem says why the live index cannot be trusted (None
+    when it can, though it may be within warn_before of expiring)."""
+    now = now or utcnow()
+    state, problem = live_state(index, base, fetch, now)
+    committed = None
+    try:
+        mine = index_state(index, base, now=now)
+        if index.serial and state and mine["serial"] > state["serial"]:
+            committed = (f"serial {mine['serial']} is committed but the site serves {state['serial']}: "
+                         "has the site deployed it?")
+    except IndexProblem as error:
+        committed = f"does not verify ({error})"
+    attention = problem is not None or state["left"] <= index.warn_before
+    issue = alert_issue(gh, repo, index)
+
+    def refused(status, answer, what):
+        hint = " (give the job `permissions: issues: write`)" if status in (401, 403, 404) else ""
+        raise RuntimeError(f"cannot {what} {repo}'s alert issue: HTTP {status} {api_message(answer)}{hint}")
+
+    if attention:
+        title, body = alert_text(index, state, problem, committed)
+        if issue is None:
+            status, answer = gh.call("POST", f"repos/{repo}/issues", {"title": title, "body": body})
+            if status != 201:
+                refused(status, answer, "open")
+            return "opened", problem
+        if issue.get("title") == title and issue.get("body") == body:
+            return "unchanged", problem
+        status, answer = gh.call("PATCH", f"repos/{repo}/issues/{issue['number']}", {"title": title, "body": body})
+        if status != 200:
+            refused(status, answer, "update")
+        return "updated", problem
+    if issue is None:
+        return "ok", None
+    note = (f"A fresh index is live: {describe_state(index, state)}. Closing." + "\n\n_Closed by `release.py index "
+            "alert`._")
+    status, answer = gh.call("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body": note})
+    if status != 201:
+        refused(status, answer, "comment on")
+    status, answer = gh.call("PATCH", f"repos/{repo}/issues/{issue['number']}",
+                             {"state": "closed", "state_reason": "completed"})
+    if status != 200:
+        refused(status, answer, "close")
+    return "closed", None
+
+
+def index_check(index, base, now=None):
+    """(errors, lines) for `index check`: the key chain and the committed
+    index verify; expiry is reported, not refused."""
+    lines, errors = [], []
+    try:
+        chain = key_chain(index, base)
+    except IndexProblem as error:
+        return [f"{index.name}: {error}"], lines
+    for generation in chain:
+        lines.append(f"{index.name}: keys generation {generation.generation} ({generation.accepted}): main "
+                     f"{generation.main[0]}, backup {generation.backup[0]}"
+                     + (f", revoked {', '.join(generation.revoked)}" if generation.revoked else ""))
+    try:
+        state = index_state(index, base, now=now, chain=chain)
+        lines.append(describe_state(index, state))
+        if state["expired"] or state["left"] <= index.warn_before:
+            warn_once(f"{index.name}: the committed index "
+                      + ("has expired" if state["expired"] else f"expires in {human(state['left'])}")
+                      + ": sign it (the signing workflow, or release.py index sign)")
+    except IndexProblem as error:
+        errors.append(f"{index.name}: {error}")
+    return errors, lines
+
+
+def index_outputs(**values):
+    target = os.environ.get("GITHUB_OUTPUT")
+    if target:
+        with open(target, "a", encoding="utf-8") as handle:
+            for key, value in values.items():
+                handle.write(f"{key}={value}\n")
+
+
+def index_summary(title, lines):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"### {title}\n\n```text\n" + "\n".join(lines) + "\n```\n")
+
+
+def index_parser(commands):
+    """The `index` subcommands, on main's parser."""
+    index_cmd = commands.add_parser("index", help="signed indexes: rab.yml's `indexes:`")
+    sub = index_cmd.add_subparsers(dest="index", required=True)
+    named = argparse.ArgumentParser(add_help=False)
+    named.add_argument("--name", help="the index (needed when rab.yml declares more than one)")
+    sub.add_parser("check", parents=[named], help="the key chain and the committed index verify")
+    sub.add_parser("sign", parents=[named], help="build, set the next serial and expiry, sign and verify")
+    verifier = sub.add_parser("verify", parents=[named], help="verify the committed index, or the live one")
+    verifier.add_argument("--live", action="store_true", help="the index served at its `url:`")
+    sub.add_parser("status", parents=[named], help="serial, signer and time to expiry, committed and live")
+    due = sub.add_parser("due", parents=[named], help="whether the index needs signing now (writes `due`)")
+    due.add_argument("--force", action="store_true", help="due whatever its state (a dispatched run)")
+    rotator = sub.add_parser("rotate", parents=[named], help="write the next keys-N.json and how to sign it")
+    rotator.add_argument("--main-pub", required=True, help="the new main key: a minisign .pub file or its RW... line")
+    rotator.add_argument("--backup-pub", help="a new backup key (default: keep the current one)")
+    rotator.add_argument("--revoke-main", action="store_true",
+                         help="the main key is lost or leaked: revoke it; the backup key alone signs")
+    sub.add_parser("alert", parents=[named], help="open, update or close the expiry alert issue (live index)")
+    canceller = sub.add_parser("cancel-stale", help="cancel this workflow's older runs waiting for approval")
+    canceller.add_argument("--run-id", type=int, help="this run (default: GITHUB_RUN_ID)")
+    sub.add_parser("deploy", parents=[named], help="deploy the sites the index names in `deploy:`")
+
+
+def index_main(args, gh=None, fetch=index_fetch, now=None, base=None):
+    """`release.py index ...`. Returns the exit status."""
+    try:
+        base = Path(base) if base else root()
+        if args.index == "cancel-stale":
+            repo, run_id = os.environ.get("GITHUB_REPOSITORY", ""), args.run_id or os.environ.get("GITHUB_RUN_ID")
+            if not repo or not run_id:
+                raise ValueError("cancel-stale runs in Actions (GITHUB_REPOSITORY and GITHUB_RUN_ID), or give "
+                                 "--run-id with GITHUB_REPOSITORY set")
+            cancelled, refused, lines = cancel_stale(gh or IndexGitHub(), repo, int(run_id))
+            for line in lines:
+                print(line, flush=True)
+            if refused:
+                warn_once(lines[-1])
+            index_summary("Older runs of this workflow", lines)
+            index_outputs(cancelled=len(cancelled), refused=len(refused))
+            return 0
+        data = parse_config(read_config(files_on_disk(base))[1])
+        index = pick_index(indexes_of(data), getattr(args, "name", None))
+        if args.index == "check":
+            errors, lines = index_check(index, base, now)
+            print("\n".join(lines))
+            if errors:
+                print("\n".join(errors), file=sys.stderr)
+                return 1
+        elif args.index == "sign":
+            signer = SIGNERS[index.signer]()
+            state = index_sign(index, base, signer, now=now)
+            print(describe_state(index, state))
+            index_outputs(serial=state["serial"] or "", file=index.file, signature=index.signature)
+            index_summary(f"Signed {index.name}", [describe_state(index, state)])
+        elif args.index in ("verify", "status"):
+            lines, failed, live = [], False, getattr(args, "live", False)
+            if args.index == "status" or not live:
+                try:
+                    state = index_state(index, base, now=now)
+                    lines.append("committed: " + describe_state(index, state))
+                    failed = state["expired"]
+                except IndexProblem as error:
+                    lines.append(f"committed: {index.name}: {error}")
+                    failed = True
+            if live or (args.index == "status" and index.url):
+                state, problem = live_state(index, base, fetch, now)
+                lines.append(f"live ({index.url}): " + (describe_state(index, state) if state else index.name)
+                             + (f": {problem}" if problem else ""))
+                failed = failed or problem is not None
+            if args.index == "status":
+                due, why = index_due(index, base, now, build=False)
+                lines.append(f"due: {'yes' if due else 'no'}: {why}")
+                print("\n".join(lines))
+                return 0
+            print("\n".join(lines))
+            return 1 if failed else 0
+        elif args.index == "due":
+            due, why = (True, "forced") if args.force else index_due(index, base, now)
+            print(f"{index.name}: {'due' if due else 'not due'}: {why}")
+            index_outputs(due="true" if due else "false")
+            index_summary(f"{index.name}: {'due' if due else 'not due'}", [why])
+        elif args.index == "rotate":
+            _, lines = index_rotate(index, base, args.main_pub, args.backup_pub, args.revoke_main)
+            print("\n".join(lines))
+        elif args.index == "alert":
+            repo = os.environ.get("GITHUB_REPOSITORY", "")
+            if not repo:
+                raise ValueError("alert needs GITHUB_REPOSITORY (owner/name), set in Actions")
+            action, problem = index_alert(index, base, gh or IndexGitHub(), repo, fetch, now)
+            print(f"{index.name}: alert issue {action}" + (f": {problem}" if problem else ""))
+            index_outputs(alert=action)
+            if problem:
+                print(f"error: the live index cannot be trusted: {problem}", file=sys.stderr)
+                return 1
+        elif args.index == "deploy":
+            lines = index_deploy(index, base)
+            print("\n".join(lines) if lines else f"{index.name} deploys no sites")
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="release.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--version", action="version", version=f"rab {VERSION}")
@@ -5221,10 +6422,13 @@ def main(argv=None):
     recorder.add_argument("--out", default="release-record.json")
     recorder.add_argument("--schema", action="store_true", help="print the record's JSON Schema and stop")
     estate_parser(commands)
+    index_parser(commands)
     site_parser(commands)
     args = parser.parse_args(argv)
     if args.command == "estate":
         return estate(args)
+    if args.command == "index":
+        return index_main(args)
     try:
         if args.command == "site":
             site_command(args)

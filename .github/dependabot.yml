@@ -21,6 +21,7 @@ updates:
       - "/publish-homebrew"
       - "/publish-chocolatey"
       - "/deploy-site"
+      - "/sign-index"
       - "/workflows"
       - "/templates"
     schedule:

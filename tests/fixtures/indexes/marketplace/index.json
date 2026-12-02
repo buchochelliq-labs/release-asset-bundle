@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "serial": 2,
+  "generated": "2026-11-01T21:57:23Z",
+  "expires": "2026-12-01T21:57:23Z",
+  "listings": {
+    "dev": {
+      "path": "packages/dev.json",
+      "sha256": "05b4b3d7472e708836f952ae038e462f806d753a76a7f15ad816f5ffa92b0e0f"
+    },
+    "dot": {
+      "path": "packages/dot.json",
+      "sha256": "1126da24fd6744225995d71181e79983519f1522a6d3c874575d9f79a28dea3a"
+    },
+    "dusk": {
+      "path": "packages/dusk.json",
+      "sha256": "bb53b8fc3c117fb47869dc9401448cb566035dcbc7bd4def114e292b48891ad3"
+    },
+    "fun": {
+      "path": "packages/fun.json",
+      "sha256": "044fc8b9bdd676f5e9963139d91ea0e10a344e578a626fb23e666d03f85408eb"
+    },
+    "high-contrast": {
+      "path": "packages/high-contrast.json",
+      "sha256": "4a1a0b1a2a1f67d352480c9d95e6c6ff188cc1f94041833a9a21b4b3339a8e7c"
+    },
+    "lumis": {
+      "path": "packages/lumis.json",
+      "sha256": "b0f13585b88b81d98fadca54838313c8852dfac4ae16a0e49ed021cd7580235f"
+    },
+    "mermaid": {
+      "path": "packages/mermaid.json",
+      "sha256": "5e12171e0b15ada5a065d3f46769c8006393d3a09cd05d378ac3ee66978d1568"
+    },
+    "mono": {
+      "path": "packages/mono.json",
+      "sha256": "7aac0e7236c2bd87c8fcc04c5946cbe454424eb994e493ac8d85c161717e6fdb"
+    },
+    "ocean": {
+      "path": "packages/ocean.json",
+      "sha256": "55b27bd4f95529ebbf34ff1d6f983d807f727769d7f71d5d15f5cbeed7f67fad"
+    },
+    "paper": {
+      "path": "packages/paper.json",
+      "sha256": "c9e123c206453bfea90ca0ef54409b5fb3c19d75270f275c04bef4fe9ccc5247"
+    },
+    "status": {
+      "path": "packages/status.json",
+      "sha256": "a4c09a9c240ed0a2095aea2ef6b0502fa9c2cd2c029ed7559d0cdacb5a177768"
+    },
+    "textcase": {
+      "path": "packages/textcase.json",
+      "sha256": "4f5e387b70a2bf172659da76b8cbc3422c68b72dac820bee05798f1b158a9aa6"
+    },
+    "wordplay": {
+      "path": "packages/wordplay.json",
+      "sha256": "c8d095d68916a2c6f87f2cdc436be496fb77077f1f0177a8486ebaffd680d04b"
+    }
+  }
+}

@@ -1,10 +1,12 @@
 # `rab.yml` reference
 
 `rab.yml` sits at the repository root. It has an optional `release:`
-mapping, a `packages:` list, and an optional `sites:` list of static sites to
-deploy (see [Sites](sites.md)); a file with `sites:` may leave out
-`packages:`, and then has nothing to release. `release.py check` validates all
-of it against the repository's manifests; the gate runs the same check on the
+mapping, a `packages:` list, an optional `sites:` list of static sites to
+deploy (see [Sites](sites.md)) and an optional `indexes:` list of signed
+indexes (see [`indexes:`](#indexes)); a file with `sites:` or `indexes:` may
+leave out `packages:`, and then has nothing to release. `release.py check`
+validates all of it against the repository's manifests; the gate runs the same
+check on the
 tagged commit and refuses a release that fails it.
 
 Its release-kit 1.x name, `release-kit.yml`, is still read until rab 3.0.0,
@@ -444,6 +446,29 @@ A `github` package can shape its release:
   The `publish-github` job needs `id-token: write` and `attestations: write`;
   the template grants both.
 
+## `indexes:`
+
+Signed indexes (a marketplace's `index.json`, say): built, given a serial and
+an expiry, signed with minisign, re-signed on a schedule and watched. A
+`rab.yml` may declare only indexes; then `check` checks only those.
+
+```yaml
+indexes:
+  - name: marketplace
+    file: index.json
+    build: python3 scripts/build_index.py
+    keys: keys/
+    comment_prefix: rs-rich-marketplace
+    expires_after: 30d
+    resign_every: 7d
+    warn_before: 7d
+    environment: marketplace-signing
+    url: https://marketplace.example.org/index.json
+```
+
+Every field, the files rab writes and the threat model are in
+[Signed indexes](indexes.md#rabyml).
+
 ## What `check` refuses
 
 - an unknown registry, or a package listed twice for the same registry;
@@ -460,7 +485,11 @@ A `github` package can shape its release:
   dependency not on crates.io, a name someone else owns, or a file the
   package does not carry. See
   [Publishing to crates.io](registries/publishing-to-crates-io.md). This part
-  runs only in `check` (and `preflight`), not in `tag` or the gate.
+  runs only in `check` (and `preflight`), not in `tag` or the gate;
+- an index with an unknown field, signer or duration, a re-sign and alert
+  window that does not fit in its expiry, a `url` that is not `https://`, a
+  `deploy` naming no listed site, or no `keys-1.json`
+  ([Signed indexes](indexes.md#rabyml)).
 
 Before any of that, the file must load. These stop `check` at once: an empty `packages:`, a package missing `name`,
 `registry`, `manifest` or `version`, an unquoted version, `artifacts` that are

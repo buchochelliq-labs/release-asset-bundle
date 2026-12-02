@@ -1,0 +1,149 @@
+# Sign a rab signed index (rab.yml's `indexes:`), installed by `release.py
+# install` when rab.yml declares one and the repository had no
+# sign-index.yml. It is the repository's own file: set INDEX below, the
+# push paths of your listings, the environment's name, and how the signed
+# index is pushed. Everything under .github/rab/ is the installed kit.
+#
+# Three jobs:
+#   due    - no secrets. Cancels this workflow's older runs that still wait
+#            for the environment's approval (or are queued behind one), so a
+#            forgotten approval cannot block every later re-sign; then says
+#            whether the index is due: unsigned, not verifying, changed by
+#            its build, within warn_before of expiring, or older than
+#            resign_every. The daily schedule asks for an approval only then.
+#   sign   - in the protected environment that holds the signing key: build,
+#            next serial, new expiry, sign, verify, commit and push.
+#   alert  - on the schedule: checks the index the site serves, and opens,
+#            updates or closes one issue when it is within warn_before of
+#            expiring or does not verify.
+#
+# Set up the environment (Settings > Environments, here `index-signing`):
+# required reviewers, deployment branches: main only, and the secrets
+# INDEX_MINISIGN_KEY (the whole minisign .key file of the newest
+# generation's main key) and INDEX_MINISIGN_PASSWORD. The backup key never
+# enters GitHub. If a ruleset protects main, push with a GitHub App that may
+# bypass it: its client id in the environment variable SIGNER_APP_CLIENT_ID
+# and its private key in the secret SIGNER_APP_PRIVATE_KEY (one repository
+# permission, Contents: read and write). See docs/indexes.md.
+#
+# Third-party actions are pinned to commits (the version is in the comment).
+name: sign index
+
+on:
+  push:
+    branches: [main]
+    # The listings the index is built from, and the key chain. The signer's
+    # own commit changes only the index and its signature, and starts nothing.
+    paths:
+      - "packages/**"
+      - "keys/**"
+      - "rab.yml"
+  schedule:
+    # Daily, 06:17 UTC: signs only when due (resign_every), and alerts.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Sign even if the index is not due
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  INDEX: marketplace   # the index's name in rab.yml
+
+jobs:
+  due:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write   # cancel this workflow's older runs stuck waiting for approval
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --quiet pyyaml
+      - name: Cancel older runs waiting for approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/rab/scripts/release.py index cancel-stale
+      - id: due
+        name: Is the index due?
+        env:
+          FORCE: ${{ inputs.force == true }}
+        run: |
+          set -euo pipefail
+          flags=(); [ "$FORCE" = true ] && flags=(--force)
+          python3 .github/rab/scripts/release.py index due --name "$INDEX" "${flags[@]}"
+
+  sign:
+    needs: due
+    if: needs.due.outputs.due == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: index-signing
+    # One signing at a time, so two runs never take the same serial.
+    concurrency:
+      group: sign-index
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      # Push with a GitHub App's token, which main's ruleset lets bypass it
+      # (asked for with contents: write on this repository only). Without a
+      # ruleset, drop this step, give the job `contents: write`, pass
+      # `push-token: ${{ github.token }}` below and drop `app-slug` (the commit
+      # is then github-actions[bot]'s).
+      - name: Mint the signer App's token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.SIGNER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SIGNER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: ./.github/rab/sign-index
+        with:
+          name: ${{ env.INDEX }}
+          minisign-key: ${{ secrets.INDEX_MINISIGN_KEY }}
+          minisign-password: ${{ secrets.INDEX_MINISIGN_PASSWORD }}
+          push-token: ${{ steps.app-token.outputs.token }}
+          # Commits as the App's bot user, `<app-slug>[bot]`, with its noreply address.
+          app-slug: ${{ steps.app-token.outputs.app-slug }}
+      # The sites rab.yml's `deploy:` names (rab's `sites:`), each target built,
+      # deployed and verified; nothing when it names none. A Cloudflare target
+      # needs the two secrets below in this environment; a GitHub Pages target
+      # is published by its own Pages workflow when the signed commit lands.
+      - name: Deploy the sites that serve it
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 .github/rab/scripts/release.py index deploy --name "$INDEX"
+
+  alert:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write   # the one alert issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --quiet pyyaml
+      - name: Check the live index and alert
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/rab/scripts/release.py index alert --name "$INDEX"

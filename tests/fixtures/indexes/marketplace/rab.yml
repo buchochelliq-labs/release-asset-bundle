@@ -1,0 +1,14 @@
+# The rs-rich plugin marketplace's index as rab.yml would declare it. The
+# index, its signature and keys-1.json are the marketplace's own (serial 2,
+# signed 2026-11-01, expired 2026-12-01 21:57:23 UTC).
+indexes:
+  - name: marketplace
+    file: index.json
+    build: python3 scripts/build_index.py
+    keys: keys/
+    comment_prefix: rs-rich-marketplace
+    expires_after: 30d
+    resign_every: 7d
+    warn_before: 7d
+    environment: marketplace-signing
+    url: https://buchochelliq-labs.github.io/rs-rich-marketplace/index.json
