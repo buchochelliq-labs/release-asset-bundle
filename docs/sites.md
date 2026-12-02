@@ -59,7 +59,7 @@ production Worker, say) need names of their own:
 Every target also takes an optional `verify_timeout`: how many seconds
 [verification](#verification) waits for the host to serve a new deploy,
 `0` to `1800` (`0` fetches once and does not wait). Without it, the host's
-default applies: 300 for GitHub Pages, 60 for Cloudflare.
+default applies: 900 for GitHub Pages, 60 for Cloudflare.
 
 ```yaml
       - { kind: github-pages, verify_timeout: 600 }   # a large site Pages is slow to switch to
@@ -248,7 +248,7 @@ passed, saying before each wait which files are not yet as built:
 | Host | Window (`verify_timeout`) | Waits between tries |
 |---|---|---|
 | Cloudflare | 60 s | 6 s (11 tries) |
-| GitHub Pages | 300 s | 5, 10, 20, then 30 s (13 tries) |
+| GitHub Pages | 900 s | 5, 10, 20, then 30 s (33 tries) |
 
 GitHub Pages gets the longer window because it can keep serving the old site
 for minutes after `deploy-pages` reports success: rs-rich-cli's docs deploy
