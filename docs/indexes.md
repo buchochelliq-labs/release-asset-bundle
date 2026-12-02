@@ -59,7 +59,7 @@ may declare only indexes (or sites): then `check` checks only those.
 | `warn_before` | `7d` | How long before it expires the alert opens. `resign_every` plus `warn_before` must be less than `expires_after`, so a healthy index is re-signed before it is ever in the alert window. |
 | `environment` | none | The protected GitHub environment that holds the key; named in the alert and rotation instructions. The workflow's `environment:` is what enforces it. |
 | `url` | none | Where the index is served (`https://` only). The signature is expected beside it. `alert` and `verify --live` read it. |
-| `deploy` | `[]` | Names from `sites:` to deploy once the index is signed (`index deploy`). |
+| `deploy` | `[]` | Names from `sites:` to deploy once the index is signed (`index deploy`). See [Deploying the sites](#deploying-the-sites). |
 
 `check` refuses an unknown key, a name used twice, an unknown signer, a
 duration it cannot read or a window that does not fit, a URL that is not
@@ -185,6 +185,24 @@ the action reads the id from the users API with the App's token (its
 `app-slug` input). The signer's commit changes only the index and its
 signature, which the push trigger's paths leave out, so it starts nothing.
 
+### Deploying the sites
+
+After the push, `index deploy` deploys each site the index names in
+`deploy:` with rab's `sites:` support (`release.py site`), target by
+target: the site is built, the host's files rendered, deployed and
+verified, its `verify:` files fetched back and compared with the build.
+
+- A **Cloudflare** target deploys from the signing job, with
+  `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the environment's
+  secrets (the template passes both).
+- A **GitHub Pages** target is not deployed from the signing job: Pages
+  takes a deploy only from a workflow with an OIDC token. The repository's
+  Pages workflow (the `deploy-site` action) publishes the signed commit when
+  it lands on the branch, and `index deploy` says so.
+
+The alert names a deploy that is behind: when the committed serial is ahead
+of the one the site serves.
+
 ### Expiry alerts
 
 `alert` reads the index **the site serves** (`url:`), not the committed one:
@@ -301,7 +319,7 @@ it.
 ## Adopting it in the rs-rich marketplace
 
 The marketplace keeps every file format. Its `rab.yml` would hold the
-declaration above (without `deploy:` until `sites:` exists), and:
+declaration above (with `deploy:` naming its site in `sites:`), and:
 
 - `scripts/build_index.py` stays the `build`. It may keep writing `serial`,
   `generated` and `expires` (rab overwrites them in place, with the same
