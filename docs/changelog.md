@@ -46,7 +46,7 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
-### Unreleased
+### v2.4.2
 
 **Fixed: GitHub Pages deploys failed `verify` while Pages was still switching.**
 After `deploy-pages` reported success, rs-rich-cli's docs kept serving the old
