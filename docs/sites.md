@@ -56,6 +56,15 @@ production Worker, say) need names of their own:
       - { kind: cloudflare, name: production, project: docs, domain: docs.example.com }
 ```
 
+Every target also takes an optional `verify_timeout`: how many seconds
+[verification](#verification) waits for the host to serve a new deploy,
+`0` to `1800` (`0` fetches once and does not wait). Without it, the host's
+default applies: 300 for GitHub Pages, 60 for Cloudflare.
+
+```yaml
+      - { kind: github-pages, verify_timeout: 600 }   # a large site Pages is slow to switch to
+```
+
 ### Cache and headers
 
 A `path` is a pattern from the site's root: it starts with `/`, may hold one
@@ -87,6 +96,7 @@ both](#github-pages).
 - an unknown target `kind`, a target missing a field its kind needs or
   carrying one it does not take, two targets with one name, and each kind's
   own value checks (a Worker name, a host name, an `https://` URL);
+- a `verify_timeout` that is not whole seconds from `0` to `1800`;
 - a path pattern that is not one, or has two `*`; a `max_age` that is not
   whole seconds in range (YAML's `true` is not a number); an `immutable` that
   is not `true` or `false`; two rules that set one header on overlapping
@@ -200,7 +210,19 @@ directory with `actions/upload-pages-artifact` and deploys it with
 `actions/deploy-pages`, both pinned by commit. The repository's Pages source
 must be *GitHub Actions* (*Settings → Pages → Build and deployment*), and the
 deploy job needs `pages: write` and `id-token: write`, in the `github-pages`
-environment.
+environment, and should have `actions: read` (below).
+
+`deploy-pages` looks the uploaded artifact up by name right after the upload,
+and GitHub's listing can lag an upload by seconds: rs-rich-cli's docs deploy
+once failed one second after uploading, with *No artifacts named
+"github-pages" were found for this workflow run*. So the action first waits
+(up to two minutes) until the run's artifacts list `github-pages`, which needs
+`actions: read`; without it, it warns and deploys without waiting. It then
+runs `deploy-pages`, and if that fails quickly, as the lookup does, runs it
+again: three attempts, 20 then 30 seconds apart. An attempt that fails after
+running for more than two minutes got past the lookup (a deploy that timed
+out, say) and is not retried, so a real failure does not cost three deploy
+timeouts.
 
 **Pages ignores `cache` and `headers`.** It sets its own `Cache-Control`
 (ten minutes) and reads no `_headers`; `site plan` lists both under
@@ -219,14 +241,27 @@ settings, not here.
 After a deploy, each `verify` file is fetched from the site's address
 (`https://<domain>/<file>`, the workers.dev URL, or the Pages URL) with a
 cache-busting query (`?rab-verify=...`) and `Cache-Control: no-cache`, and its
-SHA-256 compared with the built file's. Hosts take a few seconds to serve a
-new deploy everywhere, so it tries up to 10 times, 6 seconds apart. A file
-that still differs fails the deploy, listing each file's problem:
+SHA-256 compared with the built file's. A host takes a while to serve a new
+deploy everywhere, so verification tries again until the target's window has
+passed, saying before each wait which files are not yet as built:
+
+| Host | Window (`verify_timeout`) | Waits between tries |
+|---|---|---|
+| Cloudflare | 60 s | 6 s (11 tries) |
+| GitHub Pages | 300 s | 5, 10, 20, then 30 s (13 tries) |
+
+GitHub Pages gets the longer window because it can keep serving the old site
+for minutes after `deploy-pages` reports success: rs-rich-cli's docs deploy
+once failed verification after a minute. A target's `verify_timeout` replaces
+the window (the waits keep the host's pattern, the last one cut short to end
+on time); `site verify --timeout` replaces it for one run. A file that still
+differs at the end fails the deploy, listing each file's problem:
 
 ```text
-error: site marketplace: https://marketplace.buchochelliq-labs.com/ does not serve what was built, after 10 tries:
+error: site marketplace: https://marketplace.buchochelliq-labs.com/ does not serve what was built, after 11 tries over 60 s:
   index.json: served sha256 44ea8e..., built ca8512...
   index.json.minisig: HTTP 404
+(a host that is slow to switch to a new deploy needs a longer `verify_timeout` on the target, at most 1800 s)
 ```
 
 Choose files that change when the site does and that a cache must not keep
@@ -240,7 +275,8 @@ release.py site plan [--site S] [--target T]
 release.py site build --site S
 release.py site render --site S --target T --dir DIR
 release.py site deploy --site S --target T [--dir DIR] [--url URL] [--no-verify]
-release.py site verify --site S --target T [--dir DIR] [--url URL]
+release.py site verify --site S --target T [--dir DIR] [--url URL] [--timeout SECONDS]
+release.py site wait-artifact [--name github-pages] [--timeout 120]
 ```
 
 - **`plan`** prints JSON: per site and target, the target's `kind` and
@@ -260,7 +296,13 @@ release.py site verify --site S --target T [--dir DIR] [--url URL]
   action (it needs the workflow's OIDC token).
 - **`verify`** fetches the `verify` files from `--url` (default: the
   target's `domain` or `url`) and compares them with `--dir` (default: the
-  site's `root`).
+  site's `root`), waiting for the host as [Verification](#verification)
+  says; `--timeout` sets the window for this run.
+- **`wait-artifact`**, in a workflow only, waits until the run's artifacts
+  (`GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, with `GITHUB_TOKEN`) list `--name`,
+  and writes `listed=true|false` to `GITHUB_OUTPUT`. It never fails the job:
+  a token that cannot list artifacts, or a listing still without it after
+  `--timeout`, is a warning. The action runs it before `deploy-pages`.
 
 `site kind --site S --target T` prints a target's kind; the action uses it.
 
@@ -284,8 +326,10 @@ credentials reach only the deploy step, as environment variables.
 For Cloudflare it sets up Node 24 (no cache), installs the locked wrangler
 from `package-lock.json` (`npm ci --ignore-scripts`, into `$RUNNER_TEMP`),
 and runs `site deploy` with it. For
-GitHub Pages it runs `site render`, then `upload-pages-artifact`,
-`deploy-pages` and `site verify` against the deployed URL.
+GitHub Pages it runs `site render`, then `upload-pages-artifact`, waits for
+the artifact to be listed (`site wait-artifact`), runs `deploy-pages` (up to
+three times, see [GitHub Pages](#github-pages)) and `site verify` against the
+deployed URL.
 
 ## The workflow
 
@@ -319,6 +363,7 @@ jobs:
     needs: build
     permissions:
       contents: read
+      actions: read     # to wait until the run lists the Pages artifact
       pages: write
       id-token: write
     environment: github-pages
@@ -333,8 +378,18 @@ jobs:
 
 Each deploy job runs in a protected environment named for its host, with only
 the permissions it needs: Cloudflare's job only reads the repository and gets
-the environment's secrets; Pages' job gets the Pages and OIDC permissions and
-no secrets. The `build` job holds no credentials.
+the environment's secrets; Pages' job gets the Pages and OIDC permissions,
+read access to the run's artifacts, and no secrets. The `build` job holds no
+credentials.
+
+The template already splits building from deploying. It does not go further
+and upload the Pages artifact in the `build` job, leaving only `deploy-pages`
+to the deploy job, though that is the usual Pages split and would remove the
+upload-then-deploy race. The Pages render (which removes a `_headers` rendered
+for Cloudflare) would have to run in the `build` job, the `build` job would
+upload two artifacts for two hosts, and `deploy-site` would need a
+deploy-only mode. Waiting for the artifact and retrying the deploy fixes the
+race without any of that.
 
 A repository whose CI already builds the site (rs-rich-cli's versioned docs,
 built into `./site`) can drop the `build` field and the template's `build`
