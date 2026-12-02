@@ -64,6 +64,10 @@ requests; `--offline` skips them). `templates/rab-update.yml` is an optional
 workflow that installs the latest release on a branch and opens one pull
 request. See [Updating rab](getting-started.md#updating-rab).
 
+**Fixed: `status`, `check` and the other commands that read `rab.yml` ended in
+a Python traceback in a repository without one** (an install not yet
+configured). They now say there is no `rab.yml` and point to Getting started.
+
 ### v2.3.0
 
 **`estate` releases packages of several repositories from one manifest.**

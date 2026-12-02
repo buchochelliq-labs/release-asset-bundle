@@ -352,6 +352,17 @@ class Latest(unittest.TestCase):
         self.assertEqual(release.latest_lines(Path(self.dir.name), fetch=self.fetch, offline_mode=False),
                          [f"rab: no installed copy ({release.MANIFEST} is missing)"])
 
+    def test_status_and_check_without_rab_yml_say_so(self):
+        # The copy is installed, rab.yml not yet written: a message, not a traceback.
+        for command in (["status", "--offline"], ["check"]):
+            with mock.patch.object(release, "root", return_value=self.repo), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(release.main(command), 1, command)
+            self.assertIn(f"error: no rab.yml in {self.repo}: write one (see Getting started", err.getvalue())
+            if command[0] == "status":
+                self.assertIn("not compared with the latest release (offline)", out.getvalue())
+
     def test_status_prints_it_first(self):
         files = {"rab.yml": 'packages:\n  - name: tool\n    registry: npm\n    manifest: package.json\n'
                             '    version: "1.0.0"\n',

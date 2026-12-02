@@ -4614,6 +4614,13 @@ def main(argv=None):
             if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
                 with open(summary, "a", encoding="utf-8") as handle:
                     handle.write("### Release record\n\n```text\n" + "\n".join(lines) + "\n```\n")
+    except FileNotFoundError as error:
+        # The commands that read rab.yml, in a repository that has none yet.
+        if Path(error.filename or "").name in (CONFIG, OLD_CONFIG):
+            print(f"error: no {CONFIG} in {Path(error.filename).parent}: write one (see Getting started, "
+                  "https://buchochelliq-labs.github.io/release-asset-bundle/getting-started/)", file=sys.stderr)
+            return 1
+        raise
     except (RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
