@@ -26,7 +26,8 @@ Commands (person):
     check       rab.yml matches every manifest, names no package twice,
                 lists each package after the listed packages it depends on,
                 and declares artifacts each registry can publish; and no
-                crates.io package has what `cargo publish` would refuse.
+                crates.io package has what `cargo publish` would refuse;
+                warns when Dependabot would scan the installed copy.
                 --offline, --publish-dry-run.
     sync        rewrite rab.yml's versions from the manifests.
     pin --run ID
@@ -34,7 +35,9 @@ Commands (person):
                 CI run ID, checked as the release run will check it, and
                 rewrite its `artifact:` and `sha256:` in rab.yml.
                 --package, --dry-run.
-    status      each package: version, tag, and whether it is published.
+    status      whether the installed copy is behind rab's latest release (and
+                which of its files differ; --offline skips it), then each
+                package: version, tag, and whether it is published.
     tag         tag the release and wait for it: an annotated record tag per
                 package due (which starts nothing), then the release tag,
                 which starts the one release run. --commit, --release, --dry-run.
@@ -100,8 +103,10 @@ Commands (installing):
     install     from a rab checkout, copy the kit into the repository you
                 are in: .github/rab/ (this script and the actions) and
                 .github/workflows/rab-build.yml, with a manifest of checksums;
-                and a starter release.yml if it has none. A repository with
-                the release-kit 1.x layout is migrated to the new names.
+                and a starter release.yml if it has none; and keeps
+                Dependabot off the copy (exclude-paths in .github/dependabot.yml,
+                or a minimal one). A repository with the release-kit 1.x
+                layout is migrated to the new names.
     vendored    the installed copy is unmodified (run it in CI): it changes
                 only by installing again.
 
@@ -3578,20 +3583,25 @@ This repository's release is configured in rab.yml at its root.
 """
 
 
+def kit_layout(paths):
+    """{path in the repository: path in the kit} of the kit's files among
+    `paths` (POSIX, relative to the kit): what an install copies, from a
+    checkout or from a tree on GitHub."""
+    paths = set(paths)
+    layout = {f"{VENDOR}/scripts/release.py": "scripts/release.py", BUILD_WORKFLOW: "workflows/rab-build.yml"}
+    # The actions, what one installs (hashes pinned), and npm tools an action installs (integrity locked).
+    for name in ("action.yml", "requirements.txt", "package.json", "package-lock.json"):
+        for path in sorted(p for p in paths if p.count("/") == 1 and p.endswith(f"/{name}")):
+            layout[f"{VENDOR}/{path}"] = path
+    # The release-mode step that `estate` checks packages embed, and `estate step` writes.
+    layout[f"{VENDOR}/estate/release_mode_step.sh"] = "estate/release_mode_step.sh"
+    return {installed: path for installed, path in layout.items() if path in paths}
+
+
 def kit_files(kit=KIT):
     """{path in the repository: source file} for an install."""
-    files = {f"{VENDOR}/scripts/release.py": kit / "scripts" / "release.py",
-             BUILD_WORKFLOW: kit / "workflows" / "rab-build.yml"}
-    for action in sorted(kit.glob("*/action.yml")):
-        files[f"{VENDOR}/{action.parent.name}/action.yml"] = action
-    for lock in sorted(kit.glob("*/requirements.txt")):  # what an action installs, hashes pinned
-        files[f"{VENDOR}/{lock.parent.name}/requirements.txt"] = lock
-    for name in ("package.json", "package-lock.json"):  # npm tools an action installs, integrity locked
-        for lock in sorted(kit.glob(f"*/{name}")):
-            files[f"{VENDOR}/{lock.parent.name}/{name}"] = lock
-    # The release-mode step that `estate` checks packages embed, and `estate step` writes.
-    files[f"{VENDOR}/estate/release_mode_step.sh"] = kit / "estate" / "release_mode_step.sh"
-    return files
+    paths = [p.relative_to(kit).as_posix() for p in kit.glob("*/*") if p.is_file()]
+    return {installed: kit / path for installed, path in kit_layout(paths).items()}
 
 
 def digest(path):
@@ -3672,6 +3682,9 @@ def install(target=None, kit=KIT):
     if not starter.exists():
         shutil.copy2(kit / "templates" / "release.yml", starter)
         written.append(".github/workflows/release.yml")
+    dependabot, dependabot_lines = install_dependabot(target)
+    if dependabot:
+        written.append(dependabot)
     if migrated:
         print(f"migrated {target} from release-kit 1.x:", flush=True)
         for line in migrated:
@@ -3679,6 +3692,10 @@ def install(target=None, kit=KIT):
     print(f"installed rab {version} into {target}:", flush=True)
     for path in written:
         print(f"  {path}", flush=True)
+    if dependabot_lines:
+        print("Dependabot (rab's own Dependabot updates the copy's pins; reinstall to pick them up):", flush=True)
+        for line in dependabot_lines:
+            print(f"  {line}", flush=True)
     if migrated:
         print("Review the changes (git status, git diff) and commit them together.", flush=True)
     return written
@@ -3713,6 +3730,362 @@ def vendored(target=None):
         if file.is_file() and relative not in known and "__pycache__" not in relative:
             problems.append(f"{relative} is not part of the kit {manifest['version']}")
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Dependabot: the installed copy changes only by installing again, so
+# Dependabot must not open pull requests against it (they fail `vendored`).
+# rab's own Dependabot updates its pins; a repository picks them up by
+# reinstalling. `install` writes `exclude-paths` (globs from the repository
+# root) into the entries of the ecosystems that can read rab's files, and
+# `check` warns about a configuration that would still scan them.
+
+DEPENDABOT = (".github/dependabot.yml", ".github/dependabot.yaml")
+# The ecosystems that read a file of the installed copy, and what each must
+# exclude. github-actions reads .github/workflows/ (so rab-build.yml) and, when
+# a `directories` glob reaches them, the copy's action.yml files; pip reads
+# publish-pypi/requirements.txt; npm reads deploy-site/package.json and its
+# lockfile. No other ecosystem reads anything rab installs.
+DEPENDABOT_EXCLUDE = {"github-actions": [f"{VENDOR}/**", BUILD_WORKFLOW], "pip": [f"{VENDOR}/**"],
+                      "npm": [f"{VENDOR}/**"]}
+DEPENDABOT_COMMENT = "# rab's installed copy changes only by reinstalling (release.py install)"
+# Signs a repository's own files are in an ecosystem (outside the copy).
+PIP_FILES = ("requirements*.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile")
+
+
+def dependabot_path(target):
+    """The repository's Dependabot configuration, or None."""
+    return next((Path(target) / name for name in DEPENDABOT if (Path(target) / name).is_file()), None)
+
+
+def _node_value(mapping, key):
+    return next((v for k, v in mapping.value if getattr(k, "value", None) == key), None)
+
+
+def dependabot_updates(text):
+    """[(index, ecosystem, entry node)] for each `updates` entry, from the YAML
+    nodes, whose marks say where each is written."""
+    import yaml
+    root_node = yaml.compose(text)
+    updates = _node_value(root_node, "updates") if isinstance(root_node, yaml.MappingNode) else None
+    found = []
+    for index, entry in enumerate(getattr(updates, "value", None) or []):
+        if isinstance(entry, yaml.MappingNode):
+            found.append((index, getattr(_node_value(entry, "package-ecosystem"), "value", None), entry))
+    return found
+
+
+def _strings(node):
+    """The scalar strings of a node that is a string or a list of strings."""
+    if node is None:
+        return []
+    if isinstance(node.value, str):
+        return [node.value]
+    return [item.value for item in node.value if isinstance(item.value, str)]
+
+
+def _inside_copy(directory):
+    path = directory.strip().strip("/")
+    return path == VENDOR or path.startswith(f"{VENDOR}/")
+
+
+def _directory_glob(pattern):
+    """A Dependabot `directories` glob as a regex: * within a segment, ** across."""
+    parts = re.split(r"(\*\*|\*)", pattern.strip().rstrip("/") or "/")
+    return re.compile("".join(".*" if p == "**" else "[^/]*" if p == "*" else re.escape(p) for p in parts) + "$")
+
+
+def _globs_into_copy(directory):
+    """Whether a `directories` glob can match a directory inside the copy."""
+    if "*" not in directory:
+        return False
+    pattern = _directory_glob("/" + directory.strip().lstrip("/"))
+    # The copy's own directories (KIT is the checkout, or the copy itself), and any below.
+    names = {path.parent.name for path in KIT.glob("*/action.yml")} | {"scripts", "estate", "x", "x/y"}
+    return bool(pattern.match(f"/{VENDOR}")) or any(pattern.match(f"/{VENDOR}/{name}") for name in names)
+
+
+def wanted_exclusions(ecosystem, entry):
+    """The exclude-paths an entry needs. GitHub's options reference reads the
+    patterns relative to the entry's directory, its 2025 changelog relative to
+    the repository root: the root-relative patterns, plus each made relative
+    to every listed directory (not a glob) that contains it, satisfy both."""
+    root_paths = DEPENDABOT_EXCLUDE[ecosystem]
+    wanted = list(root_paths)
+    directories = _strings(_node_value(entry, "directory")) + _strings(_node_value(entry, "directories"))
+    for directory in directories:
+        base = directory.strip().strip("/")
+        if "*" in base or not base or _inside_copy(directory):
+            continue
+        wanted += [p[len(base) + 1:] for p in root_paths if p.startswith(f"{base}/")]
+    return list(dict.fromkeys(wanted))
+
+
+def _alias_or_anchor(lines, key):
+    """Whether the value after `key:` on its line is an alias or carries an anchor."""
+    rest = lines[key.start_mark.line][key.end_mark.column:].lstrip()
+    return rest.startswith(":") and rest[1:].lstrip().startswith(("&", "*"))
+
+
+def dependabot_problems(text, where=DEPENDABOT[0]):
+    """Why this Dependabot configuration would open pull requests against the
+    installed copy, as messages (empty: it would not)."""
+    import yaml
+    try:
+        entries = dependabot_updates(text)
+    except yaml.YAMLError as error:
+        return [f"{where}: not YAML ({error.__class__.__name__}); cannot tell whether Dependabot scans {VENDOR}/"]
+    problems = []
+    for index, ecosystem, entry in entries:
+        wanted = DEPENDABOT_EXCLUDE.get(ecosystem)
+        if wanted is None:
+            continue
+        directories = _strings(_node_value(entry, "directory")) + _strings(_node_value(entry, "directories"))
+        inside = [d for d in directories if _inside_copy(d)]
+        if inside:
+            problems.append(f"{where}: updates[{index}] ({ecosystem}) lists {', '.join(inside)}, inside the "
+                            f"installed copy: remove {'it' if len(inside) == 1 else 'them'} (rab's own "
+                            "Dependabot updates those pins; reinstall to pick them up)")
+        for directory in directories:
+            if _globs_into_copy(directory):
+                problems.append(f"{where}: updates[{index}] ({ecosystem}) has the directories glob {directory}, "
+                                f"which reaches into {VENDOR}/; exclude-paths may not exclude it (GitHub reads "
+                                "them relative to each matched directory): list the directories instead")
+        wanted = wanted_exclusions(ecosystem, entry)
+        missing = [p for p in wanted if p not in _strings(_node_value(entry, "exclude-paths"))]
+        if missing:
+            problems.append(f"{where}: updates[{index}] ({ecosystem}) would scan the installed copy: add "
+                            f"{', '.join(missing)} to its exclude-paths (release.py install does)")
+    return problems
+
+
+def exclude_vendored(text):
+    """`text` with every entry of an ecosystem in DEPENDABOT_EXCLUDE excluding
+    the installed copy, edited in place (comments, order and other entries are
+    kept), and what was changed, as lines. An entry written in flow style
+    (`- {package-ecosystem: pip, ...}`) is left alone and reported."""
+    import yaml
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    edits, changes = [], []  # (line index, new lines, whether they replace that line)
+    for index, ecosystem, entry in dependabot_updates(text):
+        if ecosystem not in DEPENDABOT_EXCLUDE:
+            continue
+        # A directory inside the copy is there only to scan it, which
+        # exclude-paths cannot undo: drop it from a block list that keeps others.
+        listed = _node_value(entry, "directories")
+        if listed is not None and not entry.flow_style and not isinstance(listed.value, str) \
+                and not listed.flow_style:
+            inside = [item for item in listed.value if isinstance(item.value, str) and _inside_copy(item.value)]
+            if inside and len(inside) < len(listed.value) \
+                    and all(re.match(r"^\s*-\s+\S+\s*(#.*)?$", lines[i.start_mark.line]) for i in inside):
+                edits += [(item.start_mark.line, [], True) for item in inside]
+                changes.append(f"updates[{index}] ({ecosystem}): directories -= "
+                               f"{', '.join(i.value for i in inside)} (inside the installed copy)")
+        node = _node_value(entry, "exclude-paths")
+        have = _strings(node)
+        missing = [p for p in wanted_exclusions(ecosystem, entry) if p not in have]
+        if not missing:
+            continue
+        what = f"updates[{index}] ({ecosystem}): exclude-paths += {', '.join(missing)}"
+        if entry.flow_style:
+            changes.append(f"left updates[{index}] ({ecosystem}) alone: it is written in flow style; add "
+                           f"{', '.join(missing)} to its exclude-paths by hand")
+            continue
+        key = next((k for k, _ in entry.value if getattr(k, "value", None) == "exclude-paths"), None)
+        if key is not None and _alias_or_anchor(lines, key):
+            # Shared with other entries (&anchor / *alias): an edit here changes them too, or breaks them.
+            changes.append(f"left updates[{index}] ({ecosystem}) alone: its exclude-paths is a YAML anchor or "
+                           f"alias; add {', '.join(missing)} by hand")
+            continue
+        if node is None:
+            # A new key, after the entry's package-ecosystem line, at its indent.
+            eco_key = next(k for k, _ in entry.value if getattr(k, "value", None) == "package-ecosystem")
+            indent = " " * eco_key.start_mark.column
+            block = [f"{indent}exclude-paths:  {DEPENDABOT_COMMENT}\n"]
+            block += [f'{indent}  - "{p}"\n' for p in missing]
+            edits.append((_node_value(entry, "package-ecosystem").end_mark.line + 1, block, False))
+        elif isinstance(node.value, str) or node.flow_style or not node.value:
+            # One string or [a, b]: rewrite the value as a flow list, in place.
+            start, end = node.start_mark, node.end_mark
+            if start.line != end.line:
+                changes.append(f"left updates[{index}] ({ecosystem}) alone: its exclude-paths spans lines; add "
+                               f"{', '.join(missing)} by hand")
+                continue
+            items = ", ".join(f'"{p}"' for p in have + missing)
+            line = lines[start.line]
+            edits.append((start.line, [line[:start.column] + f"[{items}]" + line[end.column:]], True))
+        else:
+            last = node.value[-1]
+            prefix = re.match(r"^(\s*-\s+)", lines[last.start_mark.line])
+            prefix = prefix[1] if prefix else " " * max(last.start_mark.column - 2, 0) + "- "
+            edits.append((last.end_mark.line + 1, [f'{prefix}"{p}"\n' for p in missing], False))
+        changes.append(what)
+    for at, block, replace in sorted(edits, key=lambda e: e[0], reverse=True):
+        lines[at:at + 1 if replace else at] = block
+    edited = "".join(lines)
+    try:
+        yaml.safe_load(edited)
+    except yaml.YAMLError as error:
+        # Never write a configuration Dependabot cannot read.
+        return text, [f"left the file alone: the edit would not be valid YAML ({error.__class__.__name__}); "
+                      f"exclude {VENDOR}/** from its github-actions, pip and npm entries by hand"]
+    return edited, changes
+
+
+def dependabot_ecosystems(target):
+    """The ecosystems of DEPENDABOT_EXCLUDE the repository's own files are in."""
+    target = Path(target)
+    found = []
+    workflows = target / ".github" / "workflows"
+    own = [w for w in (sorted(workflows.glob("*.y*ml")) if workflows.is_dir() else ())
+           if w.name != PurePosixPath(BUILD_WORKFLOW).name]
+    if own or (target / "action.yml").is_file() or (target / "action.yaml").is_file():
+        found.append("github-actions")
+    for pattern in PIP_FILES:
+        if any(VENDOR not in p.relative_to(target).as_posix() and ".git/" not in p.relative_to(target).as_posix()
+               for p in target.glob(pattern)):
+            found.append("pip")
+            break
+    if (target / "package.json").is_file():
+        found.append("npm")
+    return found
+
+
+def minimal_dependabot(ecosystems):
+    """A dependabot.yml with one weekly entry per ecosystem, each excluding the copy."""
+    text = ("# Written by rab's release.py install. Dependabot keeps this repository's own\n"
+            "# dependencies current; the installed copy under .github/rab/ (and\n"
+            "# .github/workflows/rab-build.yml) is excluded: it changes only by reinstalling,\n"
+            "# and rab's own Dependabot updates its pins.\n"
+            "version: 2\nupdates:\n")
+    for ecosystem in ecosystems:
+        text += (f"  - package-ecosystem: {ecosystem}\n    directory: \"/\"\n    schedule:\n      interval: weekly\n"
+                 f"    exclude-paths:  {DEPENDABOT_COMMENT}\n")
+        text += "".join(f'      - "{p}"\n' for p in DEPENDABOT_EXCLUDE[ecosystem])
+    return text
+
+
+def dependabot_warnings(target):
+    """`check`'s warnings: the Dependabot configuration would scan the
+    installed copy. None without an installed copy or a configuration."""
+    target = Path(target)
+    path = dependabot_path(target)
+    if path is None or not (target / VENDOR).is_dir():
+        return []
+    return dependabot_problems(path.read_text(encoding="utf-8"), path.relative_to(target).as_posix())
+
+
+def install_dependabot(target):
+    """Keep the repository's Dependabot off the installed copy: edit its
+    configuration, or write a minimal one when it has none and its own files
+    are in an ecosystem Dependabot updates. Returns (path written or None, lines)."""
+    target = Path(target)
+    path = dependabot_path(target)
+    if path is None:
+        ecosystems = dependabot_ecosystems(target)
+        if not ecosystems:
+            return None, []
+        path = target / DEPENDABOT[0]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(minimal_dependabot(ecosystems), encoding="utf-8")
+        return DEPENDABOT[0], [f"wrote {DEPENDABOT[0]} ({', '.join(ecosystems)}, weekly), excluding {VENDOR}/"]
+    name = path.relative_to(target).as_posix()
+    text = path.read_text(encoding="utf-8")
+    import yaml
+    try:
+        edited, changes = exclude_vendored(text)
+    except yaml.YAMLError:
+        return None, [f"left {name} alone: it is not YAML; exclude {VENDOR}/** from its github-actions, pip and npm "
+                      "entries by hand"]
+    lines = [f"{name}: {line}" for line in changes]
+    # What the edit could not fix (a directory inside the copy, a glob into it), from check's warnings.
+    lines += [f"{name}: {p.split(': ', 1)[1]}" for p in dependabot_problems(edited, name)
+              if "inside the installed copy" in p or "directories glob" in p]
+    if edited != text:
+        path.write_text(edited, encoding="utf-8")
+        return name, lines
+    return None, lines
+
+
+
+# ---------------------------------------------------------------------------
+# Is the installed copy the latest release? (`status`). rab's pins are updated
+# here, by rab's own Dependabot; a repository picks them up by reinstalling.
+
+KIT_REPOSITORY = "buchochelliq-labs/release-asset-bundle"
+
+
+def public_api(path):
+    """The JSON of a GET on GitHub's REST API. No token is needed (the
+    unauthenticated limit is 60 requests an hour); GH_TOKEN or GITHUB_TOKEN,
+    when set, raises it."""
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    if token := os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    with urlopen(Request(f"https://api.github.com{path}", headers=headers), timeout=20) as response:
+        return json.loads(response.read())
+
+
+def git_blob_sha(data):
+    """The id git (and GitHub's trees API) gives a file's bytes."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def release_key(version):
+    """((major, minor, patch), commits after it) of a tag or `git describe`
+    (v2.3.0, v2.3.0-4-gabc1234-dirty), or None for anything else."""
+    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g[0-9a-f]+)?(?:-dirty)?$", version or "")
+    return ((int(match[1]), int(match[2]), int(match[3])), int(match[4] or 0)) if match else None
+
+
+def latest_lines(target=None, fetch=public_api, offline_mode=None):
+    """Whether the installed copy is behind rab's latest release, and which of
+    its files (the script, actions, workflow and pinned requirements) differ
+    from that release's: two GitHub API requests. Offline, or when GitHub does
+    not answer, it says so and checks nothing."""
+    target = Path(target) if target else root()
+    try:
+        manifest = json.loads((target / MANIFEST).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [f"rab: no installed copy ({MANIFEST} is missing)"]
+    installed = manifest.get("version", "?")
+    if offline() if offline_mode is None else offline_mode:
+        return [f"rab {installed} installed; not compared with the latest release (offline)"]
+    try:
+        tag = fetch(f"/repos/{KIT_REPOSITORY}/releases/latest")["tag_name"]
+        tree = fetch(f"/repos/{KIT_REPOSITORY}/git/trees/{quote(tag)}?recursive=1")
+        blobs = {entry["path"]: entry["sha"] for entry in tree["tree"] if entry.get("type") == "blob"}
+    except (OSError, ValueError, KeyError, TypeError) as error:  # URLError and HTTPError are OSErrors
+        reason = getattr(error, "reason", None) or error.__class__.__name__
+        return [f"rab {installed} installed; GitHub did not say which release is the latest ({reason}): "
+                "not compared"]
+    layout = kit_layout(blobs)
+    differ = []
+    for path, kit_path in layout.items():
+        file = target / path
+        if not file.is_file():
+            differ.append(f"{path} (new in {tag})")
+        elif git_blob_sha(file.read_bytes()) != blobs[kit_path]:
+            differ.append(path)
+    differ += [f"{path} (not in {tag})" for path in manifest.get("files", {}) if path not in layout]
+    mine, latest = release_key(installed), release_key(tag)
+    behind = mine is not None and latest is not None and mine[0] < latest[0]
+    if behind:
+        lines = [f"rab {installed} installed; {tag} is the latest release: install it again from a checkout of "
+                 f"{tag} (git -C ../release-asset-bundle checkout {tag}, then release.py install)"]
+    elif not differ:
+        return [f"rab {installed} installed; {tag} is the latest release, and the copy matches it"]
+    else:
+        lines = [f"rab {installed} installed; {tag} is the latest release"]
+    if differ:
+        lines.append(f"  files that differ from {tag}:")
+        lines += [f"    {path}" for path in differ]
+    if tree.get("truncated"):
+        lines.append("  (GitHub truncated the tree: the list may be incomplete)")
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -4776,7 +5149,9 @@ def main(argv=None):
     pinner.add_argument("--run", required=True, type=int, help="the successful CI run whose artifacts to pin")
     pinner.add_argument("--package", help="pin only this package's ci-artifacts")
     pinner.add_argument("--dry-run", action="store_true", help="check and print, but leave rab.yml as it is")
-    commands.add_parser("status")
+    stater = commands.add_parser("status")
+    stater.add_argument("--offline", action="store_true",
+                        help=f"do not ask GitHub for rab's latest release (also {OFFLINE}=1)")
     tagger = commands.add_parser("tag")
     tagger.add_argument("--commit")
     tagger.add_argument("--release", dest="wanted")
@@ -4854,6 +5229,8 @@ def main(argv=None):
         if args.command == "site":
             site_command(args)
         elif args.command == "check":
+            for warning in dependabot_warnings(root()):
+                warn_once(warning)
             if errors := check(files_on_disk()):
                 print("\n".join(errors), file=sys.stderr)
                 return 1
@@ -4882,6 +5259,7 @@ def main(argv=None):
                   f"Wrote {CONFIG}. Commit it on its own (the pin is the only change rule 4 allows after the "
                   "build), then tag.")
         elif args.command == "status":
+            print("\n".join(latest_lines(offline_mode=args.offline or offline())), flush=True)
             print("\n".join(status_lines()))
         elif args.command == "tag":
             tag(args.commit, args.remote, args.timeout, args.dry_run, args.wanted)
@@ -4941,6 +5319,13 @@ def main(argv=None):
             if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
                 with open(summary, "a", encoding="utf-8") as handle:
                     handle.write("### Release record\n\n```text\n" + "\n".join(lines) + "\n```\n")
+    except FileNotFoundError as error:
+        # The commands that read rab.yml, in a repository that has none yet.
+        if Path(error.filename or "").name in (CONFIG, OLD_CONFIG):
+            print(f"error: no {CONFIG} in {Path(error.filename).parent}: write one (see Getting started, "
+                  "https://buchochelliq-labs.github.io/release-asset-bundle/getting-started/)", file=sys.stderr)
+            return 1
+        raise
     except (RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

@@ -14,7 +14,9 @@ rab (release-kit until 1.7.0) is tagged `vX.Y.Z`:
 the one before it (`v2.0.2` → `v2.0.3`, `v2.1.0` or `v3.0.0`), and every
 version in this changelog is tagged. A fix to a version that is merged but not
 yet tagged goes into that version (its `VERSION` and changelog entry), not a
-new one. A test checks this from v2.0.0 on.
+new one. Changes merged after a release collect under **Unreleased**, and
+`VERSION` stays at the last release; the maintainer decides when they ship and
+with which number, the next one. A test checks this from v2.0.0 on.
 
 `release.py --version` prints the version of the script (`rab 2.0.0`). An
 installed copy records where it came from in `.github/rab/manifest.json`:
@@ -38,7 +40,8 @@ every installed file to its SHA-256; `release.py vendored` compares against
 it, and prints the version (`rab v2.0.0: the installed copy is unmodified.`).
 
 To move a repository to a new version: pull the kit, check out the tag you
-want, run `install`, and open a PR. From release-kit 1.x, see
+want, run `install`, and open a PR. `release.py status` says when a newer
+release is out ([Updating rab](getting-started.md#updating-rab)). From release-kit 1.x, see
 [Migrating from release-kit 1.x](migrating-to-rab.md).
 
 ## Changelog
@@ -72,6 +75,27 @@ rab's own documentation is now deployed this way: rab's `rab.yml` declares the
 `docs` site (no packages), and `docs.yml` builds it with `site build` and
 deploys it with `deploy-site`, which checks that Pages serves the built
 `index.html` and `sites/index.html`.
+
+**Dependabot stays off the installed copy; rab's pins are updated here (#37).**
+Dependabot opened pull requests against `.github/rab/` in repositories that
+install rab (its hashed `publish-pypi/requirements.txt`, for one), and they
+could never pass `vendored`. `install` now adds Dependabot's `exclude-paths`
+for `.github/rab/**` (and `.github/workflows/rab-build.yml`) to the
+`github-actions`, `pip` and `npm` (for `deploy-site`'s wrangler lockfile)
+entries of `.github/dependabot.yml`, editing it line
+by line and keeping its comments and other entries, or writes a minimal one
+when there is none. `check` warns when a configuration would still scan the
+copy. rab's own Dependabot now also lists `publish-homebrew`,
+`publish-chocolatey`, `deploy-site` and `publish-pypi`'s requirements, and a test keeps the
+list complete. `status` starts with whether the installed copy is behind rab's
+latest release and which of its files differ (two unauthenticated GitHub API
+requests; `--offline` skips them). `templates/rab-update.yml` is an optional
+workflow that installs the latest release on a branch and opens one pull
+request. See [Updating rab](getting-started.md#updating-rab).
+
+**Fixed: `status`, `check` and the other commands that read `rab.yml` ended in
+a Python traceback in a repository without one** (an install not yet
+configured). They now say there is no `rab.yml` and point to Getting started.
 
 ### v2.3.0
 

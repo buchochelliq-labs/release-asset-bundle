@@ -35,6 +35,7 @@ jobs:
             > "$consumer/.github/workflows/ci.yml"
           python3 scripts/release.py install --into "$consumer"
           cp templates/sites.yml "$consumer/.github/workflows/sites.yml"   # not installed; linted as a consumer's copy
+          cp templates/rab-update.yml "$consumer/.github/workflows/"   # the optional update workflow
           (cd "$consumer" && python3 .github/rab/scripts/release.py vendored && actionlint)
           actionlint .github/workflows/*.yml
           python3 tests/extract_scripts.py lint-scripts
