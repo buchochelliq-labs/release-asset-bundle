@@ -251,7 +251,9 @@ release.py site verify --site S --target T [--dir DIR] [--url URL]
 - **`render`** writes the host's files into `DIR` and prints what it wrote;
   for Cloudflare it also writes the wrangler config to a temporary directory
   and prints its path. A `_headers` that rab did not write is refused, not
-  overwritten: declare its rules in `rab.yml`.
+  overwritten: declare its rules in `rab.yml`. A build missing a `verify`
+  file is refused: every host renders before it uploads, so it fails before
+  anything is deployed.
 - **`deploy`** builds (when the site has a `build` and no `--dir` is given),
   renders, deploys and verifies. `--url` verifies against another address;
   `--no-verify` skips verification. GitHub Pages deploys only from the

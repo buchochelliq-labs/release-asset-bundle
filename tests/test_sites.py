@@ -194,6 +194,7 @@ class Render(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.built = Path(self.dir.name)
         (self.built / "index.json").write_text("{}\n")
+        (self.built / "index.json.minisig").write_text("sig\n")  # a complete build: both verify files
         [self.site] = release.load_sites(reader(MARKETPLACE))
 
     def tearDown(self):
@@ -236,6 +237,17 @@ class Render(unittest.TestCase):
         # Pages takes no _headers, so the site's own file is left alone.
         self.assertEqual(release.render_site(self.site, self.site.target("github-pages"), self.built), [])
         self.assertTrue((self.built / "_headers").exists())
+
+    def test_a_build_missing_a_verify_file_is_refused_before_upload(self):
+        # The action's Pages steps upload right after `render`: an incomplete
+        # build must fail there, not after deploy-pages replaced the live site.
+        (self.built / "index.json.minisig").unlink()
+        for kind in ("github-pages", "cloudflare"):
+            with self.assertRaisesRegex(RuntimeError, "verify names index.json.minisig, which .* does not have"):
+                release.render_site(self.site, self.site.target(kind), self.built)
+            self.assertFalse((self.built / "_headers").exists(), "nothing written")
+        (self.built / "index.json.minisig").write_text("sig\n")
+        self.assertEqual(release.render_site(self.site, self.site.target("github-pages"), self.built), [])
 
     def test_pages_removes_rabs_file_for_cloudflare(self):
         release.render_site(self.site, self.site.target("cloudflare"), self.built)
@@ -472,7 +484,10 @@ class Command(unittest.TestCase):
     def test_errors_name_the_fix(self):
         self.assertEqual(self.main("site", "plan", "--site", "nope")[2],
                          "error: rab.yml has no site 'nope' (its sites: marketplace)\n")
-        self.assertEqual(self.main("site", "verify", "--site", "marketplace", "--target", "github-pages")[2],
+        # Without GITHUB_REPOSITORY (outside Actions) GitHub Pages has no address to derive; in Actions
+        # it is always set, so clear it here or the test depends on where it runs.
+        self.assertEqual(self.main("site", "verify", "--site", "marketplace", "--target", "github-pages",
+                                   env={"GITHUB_REPOSITORY": ""})[2],
                          "error: site marketplace (github-pages): pass --url; the address is known only once "
                          "deployed\n")
         (self.repo / "rab.yml").write_text(site_yaml(targets=[{"kind": "s3"}]))
