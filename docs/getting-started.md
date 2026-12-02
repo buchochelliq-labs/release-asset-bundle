@@ -32,6 +32,7 @@ python3 ../release-asset-bundle/scripts/release.py install
 | `.github/rab/estate/release_mode_step.sh` | the release-mode step a package's `publish.yml` embeds, for [estate releases](estate.md) |
 | `.github/workflows/rab-build.yml` | the reusable build workflow |
 | `.github/workflows/release.yml` | the starter release workflow, **only if the repository has none** |
+| `.github/dependabot.yml` | edited (or, if there is none, written) so Dependabot leaves the installed copy alone: see [Updating rab](#updating-rab) |
 
 Why a copy, and not `uses: buchochelliq-labs/release-asset-bundle/gate@v2`? A
 copy is pinned and reviewable. Your repository runs exactly the code in its own
@@ -42,6 +43,7 @@ directory instead of the repository you are in.
 To update later: `git -C ../release-asset-bundle pull`, run `install` again,
 and open a PR. That replaces `.github/rab/` (files the new version dropped
 are removed) and the build workflow, and leaves your `release.yml` alone.
+See [Updating rab](#updating-rab).
 
 !!! note "Coming from release-kit 1.x?"
     `install` migrates the old layout (`release-kit.yml`,
@@ -165,11 +167,9 @@ fails when anyone edits, deletes or adds a file in the installed copy, so the
 copy changes only by installing again.
 
 !!! note "Dependabot"
-    If your repository's Dependabot updates GitHub Actions, it may open PRs
-    that change `.github/workflows/rab-build.yml`. That file is part of
-    the installed copy, so `vendored` fails on them. Close those PRs and
-    reinstall a newer rab instead; rab's own Dependabot keeps
-    its pins current.
+    `install` keeps your repository's Dependabot off the installed copy, and
+    `check` warns when a configuration would still scan it. See
+    [Updating rab](#updating-rab).
 
 ## 5. Set up each registry once
 
@@ -201,3 +201,109 @@ python3 .github/rab/scripts/release.py tag
 
 For each later release: bump the versions in the manifests, run `sync` to copy
 them into `rab.yml`, merge the PR, and run `tag` again.
+
+## Updating rab
+
+The installed copy pins things: the actions its `action.yml` files and
+`rab-build.yml` use (each to a commit), and what `publish-pypi` installs
+(`publish-pypi/requirements.txt`, every hash pinned). Those pins are updated
+**in rab**, by rab's own Dependabot, and reach your repository when you install
+a newer rab. A Dependabot PR against `.github/rab/` in your repository could
+never pass: `vendored` refuses any edit to the copy.
+
+### Dependabot stays off the copy
+
+`install` edits `.github/dependabot.yml` (or `.github/dependabot.yaml`) line by
+line, keeping comments and the other entries, and adds Dependabot's
+`exclude-paths` to the entries of the two ecosystems that can read a file of
+the copy:
+
+| Ecosystem | Reads | `install` adds to `exclude-paths` |
+|---|---|---|
+| `github-actions` | `.github/workflows/` (so `rab-build.yml`), and the copy's `action.yml` files when a `directories` glob reaches them | `.github/rab/**`, `.github/workflows/rab-build.yml` |
+| `pip` | `publish-pypi/requirements.txt`, when a directory or glob reaches it | `.github/rab/**` |
+
+```yaml
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    exclude-paths:  # rab's installed copy changes only by reinstalling (release.py install)
+      - ".github/rab/**"
+      - ".github/workflows/rab-build.yml"
+```
+
+GitHub's options reference reads `exclude-paths` relative to the entry's
+`directory`, while its 2025 changelog says relative to the repository root.
+`install` writes patterns that hold either way: the root-relative ones above,
+and for an entry whose directory contains them, the same made relative to it
+(`directory: /.github` also gets `rab/**`).
+
+Other ecosystems (`cargo`, `npm`, `docker`, ...) read nothing rab installs
+and are left as they are. Installing again changes nothing once the paths are
+there. Where `exclude-paths` cannot help, `install` says what to do:
+
+- an entry that names a directory inside the copy (`directory:
+  /.github/rab/publish-pypi`, or `/.github/rab/gate` in `directories`) is
+  there only to scan it. `install` drops such a directory from a
+  `directories` list that names others, and otherwise asks you to remove it;
+- a `directories` glob that reaches into the copy (`/**`, `/.github/**`):
+  each directory it matches would need its own pattern, so list the
+  directories instead;
+- an entry written in flow style (`- {package-ecosystem: pip, ...}`) cannot
+  take a new line, and an `exclude-paths` that is a YAML anchor or alias is
+  shared with other entries: add the paths by hand. `install` never writes a
+  file that would not parse.
+
+A repository with no Dependabot configuration gets a minimal one, with a
+weekly entry for each such ecosystem its own files are in (`github-actions`
+for its workflows, which `release.yml` always is; `pip` for a
+`requirements*.txt`, `pyproject.toml`, `setup.py`, `setup.cfg` or `Pipfile` at
+the root), each excluding the copy. Keep it, or edit it as your own.
+
+`check` warns (it does not fail) when the configuration would scan the copy:
+an entry of those ecosystems without the paths, or one naming a directory
+inside it. Pull requests Dependabot already opened against `.github/rab/` can
+be closed: reinstalling brings the same update.
+
+### Knowing a newer rab is out
+
+`status` starts with a line about the installed copy, from two requests to
+GitHub's REST API (no token needed; `GH_TOKEN` or `GITHUB_TOKEN`, when set,
+raises the rate limit):
+
+```text
+rab v2.3.0 installed; v2.4.0 is the latest release: install it again from a checkout of v2.4.0 (git -C ../release-asset-bundle checkout v2.4.0, then release.py install)
+  files that differ from v2.4.0:
+    .github/rab/publish-pypi/requirements.txt
+    .github/workflows/rab-build.yml
+```
+
+The files are those of the copy that differ from the latest release's (or are
+new in it, or gone from it). `status --offline` (or `RAB_OFFLINE=1`) asks
+nothing, and when GitHub does not answer the line says so and the rest of
+`status` runs as before.
+
+### One pull request per rab release
+
+`templates/rab-update.yml` is an optional workflow: copy it to
+`.github/workflows/`. Once a week it installs rab's latest release on a branch
+`rab-update/vX.Y.Z`, checks it with `vendored`, and opens one pull request,
+once per release. It needs the repository setting *Allow GitHub Actions to
+create and approve pull requests*. A pull request opened with the job's own
+token starts no workflows: close and reopen it to run CI, or give the job a
+GitHub App token.
+
+### Updating rab's own pins (maintainers)
+
+rab's `.github/dependabot.yml` lists every directory with an `action.yml`, the
+build workflow, the template and CI (`github-actions`), and `publish-pypi`
+(`pip`). A test checks that every action and hashed requirements file is
+listed, and that `publish-pypi/requirements.in` and `requirements.txt` pin
+the same versions. When a Dependabot PR changes only one of them, compile the
+lock again with the command in its header, moving `--exclude-newer` to today:
+
+```sh
+uv pip compile publish-pypi/requirements.in --universal --generate-hashes \
+  --python-version 3.11 --exclude-newer YYYY-MM-DD -o publish-pypi/requirements.txt
+```

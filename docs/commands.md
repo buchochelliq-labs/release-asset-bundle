@@ -43,6 +43,14 @@ manifests, dependencies, who owns the name, and what each package carries
 also warns, on lines starting `warning:`, about library crates in the
 workspace that `rab.yml` does not publish. Warnings do not fail it.
 
+With an installed copy, it also warns when `.github/dependabot.yml` would
+scan it: a `github-actions` or `pip` entry whose `exclude-paths` lacks
+`.github/rab/**` (and, for `github-actions`, `.github/workflows/rab-build.yml`),
+one that names a directory inside `.github/rab/`, or a `directories` glob
+that reaches into it. Patterns are checked both relative to the repository
+root and relative to the entry's directory. `install` adds the paths;
+see [Updating rab](getting-started.md#updating-rab).
+
 | Option | Meaning |
 |---|---|
 | `--offline` | Skip the checks that ask crates.io. `RAB_OFFLINE=1` does the same. |
@@ -101,10 +109,22 @@ Before the first pin, write any placeholder (`artifact: 1`, a 64-zero
 ### `status`
 
 ```sh
-release.py status
+release.py status [--offline]
 ```
 
-Prints the release, its tag and where the tag is on the remote, then one line
+First, one line about the installed copy: its version, rab's latest release
+(from GitHub's REST API, no token needed), whether the copy is behind it, and
+which of the copy's files differ from that release's. `--offline` (or
+`RAB_OFFLINE=1`) skips it, and when GitHub does not answer it says so and
+carries on. See [Updating rab](getting-started.md#knowing-a-newer-rab-is-out).
+
+```text
+rab v2.3.0 installed; v2.4.0 is the latest release: install it again from a checkout of v2.4.0 (git -C ../release-asset-bundle checkout v2.4.0, then release.py install)
+  files that differ from v2.4.0:
+    .github/rab/publish-pypi/requirements.txt
+```
+
+Then it prints the release, its tag and where the tag is on the remote, then one line
 per package: the package, its record tag, the commit that tag is on (or
 `untagged`), and `published` or `due`. Under a `github` package with
 `homebrew` or `chocolatey`, one line per such channel gives its
@@ -227,6 +247,15 @@ install into the kit itself. It replaces `.github/rab/`, writes
 `.github/workflows/release.yml` only if there is none, and prints every path
 written. The version recorded is `git describe --tags --always --dirty` of
 the checkout. See [Getting started](getting-started.md#1-install-the-copy).
+
+It also keeps Dependabot off the copy: it adds `exclude-paths` for
+`.github/rab/**` (and `.github/workflows/rab-build.yml` for
+`github-actions`) to the `github-actions` and `pip` entries of
+`.github/dependabot.yml`, editing only the lines it adds, or writes a minimal
+file when there is none and the repository has workflows or Python manifests
+at its root. It prints what it changed, and what it could not (an entry in
+flow style, a directory inside the copy). See
+[Updating rab](getting-started.md#dependabot-stays-off-the-copy).
 
 In a repository with release-kit 1.x's layout, `install` first migrates it,
 and prints each change:
