@@ -46,7 +46,9 @@ workspace that `rab.yml` does not publish. Warnings do not fail it.
 With an installed copy, it also warns when `.github/dependabot.yml` would
 scan it: a `github-actions` or `pip` entry whose `exclude-paths` lacks
 `.github/rab/**` (and, for `github-actions`, `.github/workflows/rab-build.yml`),
-or one that names a directory inside `.github/rab/`. `install` adds the paths;
+one that names a directory inside `.github/rab/`, or a `directories` glob
+that reaches into it. Patterns are checked both relative to the repository
+root and relative to the entry's directory. `install` adds the paths;
 see [Updating rab](getting-started.md#updating-rab).
 
 | Option | Meaning |

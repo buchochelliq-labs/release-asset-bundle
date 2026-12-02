@@ -117,6 +117,60 @@ class ExcludeVendored(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("lists /.github/rab/publish-pypi, inside the installed copy: remove it", problems[0])
 
+    def test_patterns_also_relative_to_the_entry_s_directory(self):
+        # GitHub's options reference reads exclude-paths relative to the
+        # entry's directory, its changelog relative to the root: write both.
+        text = ("version: 2\nupdates:\n  - package-ecosystem: pip\n    directory: /.github\n"
+                "    schedule:\n      interval: weekly\n"
+                "  - package-ecosystem: github-actions\n    directories: [\"/\", \"/.github/\", \"/docs\"]\n"
+                "    schedule:\n      interval: weekly\n")
+        edited, _ = release.exclude_vendored(text)
+        updates = __import__("yaml").safe_load(edited)["updates"]
+        self.assertEqual(updates[0]["exclude-paths"], [".github/rab/**", "rab/**"])
+        self.assertEqual(updates[1]["exclude-paths"], [".github/rab/**", ".github/workflows/rab-build.yml",
+                                                       "rab/**", "workflows/rab-build.yml"])
+        self.assertEqual(release.dependabot_problems(edited), [])
+        # An entry with only the root-relative patterns is still warned about.
+        problems = release.dependabot_problems(text.replace("    directory: /.github\n",
+                                                            "    directory: /.github\n    exclude-paths: [\".github/rab/**\"]\n"))
+        self.assertIn("updates[0] (pip) would scan the installed copy: add rab/**", problems[0])
+
+    def test_a_directories_glob_into_the_copy_is_reported(self):
+        text = ("version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directories:\n      - \"/**\"\n"
+                "    schedule:\n      interval: weekly\n")
+        edited, _ = release.exclude_vendored(text)
+        problems = release.dependabot_problems(edited)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("has the directories glob /**, which reaches into .github/rab/", problems[0])
+        for harmless in ["/*", "/packages/*", "/.github/workflows/**"]:
+            self.assertFalse(release._globs_into_copy(harmless), harmless)
+        for reaching in ["/**", "/.github/**", "/.github/*/gate", "/.github/rab/*"]:
+            self.assertTrue(release._globs_into_copy(reaching), reaching)
+
+    def test_anchors_and_aliases_are_left_alone(self):
+        text = ("version: 2\nupdates:\n"
+                "  - package-ecosystem: pip\n    directory: /\n    exclude-paths: &excluded [\"vendor/**\"]\n"
+                "  - package-ecosystem: github-actions\n    directory: /\n    exclude-paths: *excluded\n"
+                "  - package-ecosystem: npm\n    directory: /\n    exclude-paths: *excluded\n")
+        edited, changes = release.exclude_vendored(text)
+        self.assertEqual(edited, text)
+        self.assertEqual([c.split(":")[0] for c in changes],
+                         ["left updates[0] (pip) alone", "left updates[1] (github-actions) alone"])
+        self.assertIn("YAML anchor or alias", changes[1])
+
+    def test_an_edit_that_would_break_the_yaml_is_not_made(self):
+        # A sequence anchored on its own line: appending is fine, the result still parses.
+        text = ("version: 2\nupdates:\n  - package-ecosystem: pip\n    directory: /\n    exclude-paths:\n"
+                "      - &v vendor/**\n  - package-ecosystem: npm\n    directory: /\n    exclude-paths: [*v]\n")
+        edited, _ = release.exclude_vendored(text)
+        self.assertEqual(__import__("yaml").safe_load(edited)["updates"][0]["exclude-paths"],
+                         ["vendor/**", ".github/rab/**"])
+        with mock.patch.object(release, "dependabot_updates", side_effect=lambda t: [
+                (0, "pip", __import__("yaml").compose("package-ecosystem: pip\nexclude-paths: [a]\n"))]):
+            broken, changes = release.exclude_vendored("package-ecosystem: pip\nexclude-paths: [a]\nx: {\n")
+        self.assertEqual(broken, "package-ecosystem: pip\nexclude-paths: [a]\nx: {\n")
+        self.assertIn("would not be valid YAML", changes[0])
+
     def test_a_file_without_a_final_newline(self):
         text = "version: 2\nupdates:\n  - package-ecosystem: pip\n    directory: /\n    exclude-paths:\n      - a/**"
         edited, _ = release.exclude_vendored(text)

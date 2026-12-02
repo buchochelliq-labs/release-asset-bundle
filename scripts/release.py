@@ -3153,6 +3153,44 @@ def _inside_copy(directory):
     return path == VENDOR or path.startswith(f"{VENDOR}/")
 
 
+def _directory_glob(pattern):
+    """A Dependabot `directories` glob as a regex: * within a segment, ** across."""
+    parts = re.split(r"(\*\*|\*)", pattern.strip().rstrip("/") or "/")
+    return re.compile("".join(".*" if p == "**" else "[^/]*" if p == "*" else re.escape(p) for p in parts) + "$")
+
+
+def _globs_into_copy(directory):
+    """Whether a `directories` glob can match a directory inside the copy."""
+    if "*" not in directory:
+        return False
+    pattern = _directory_glob("/" + directory.strip().lstrip("/"))
+    # The copy's own directories (KIT is the checkout, or the copy itself), and any below.
+    names = {path.parent.name for path in KIT.glob("*/action.yml")} | {"scripts", "estate", "x", "x/y"}
+    return bool(pattern.match(f"/{VENDOR}")) or any(pattern.match(f"/{VENDOR}/{name}") for name in names)
+
+
+def wanted_exclusions(ecosystem, entry):
+    """The exclude-paths an entry needs. GitHub's options reference reads the
+    patterns relative to the entry's directory, its 2025 changelog relative to
+    the repository root: the root-relative patterns, plus each made relative
+    to every listed directory (not a glob) that contains it, satisfy both."""
+    root_paths = DEPENDABOT_EXCLUDE[ecosystem]
+    wanted = list(root_paths)
+    directories = _strings(_node_value(entry, "directory")) + _strings(_node_value(entry, "directories"))
+    for directory in directories:
+        base = directory.strip().strip("/")
+        if "*" in base or not base or _inside_copy(directory):
+            continue
+        wanted += [p[len(base) + 1:] for p in root_paths if p.startswith(f"{base}/")]
+    return list(dict.fromkeys(wanted))
+
+
+def _alias_or_anchor(lines, key):
+    """Whether the value after `key:` on its line is an alias or carries an anchor."""
+    rest = lines[key.start_mark.line][key.end_mark.column:].lstrip()
+    return rest.startswith(":") and rest[1:].lstrip().startswith(("&", "*"))
+
+
 def dependabot_problems(text, where=DEPENDABOT[0]):
     """Why this Dependabot configuration would open pull requests against the
     installed copy, as messages (empty: it would not)."""
@@ -3172,6 +3210,12 @@ def dependabot_problems(text, where=DEPENDABOT[0]):
             problems.append(f"{where}: updates[{index}] ({ecosystem}) lists {', '.join(inside)}, inside the "
                             f"installed copy: remove {'it' if len(inside) == 1 else 'them'} (rab's own "
                             "Dependabot updates those pins; reinstall to pick them up)")
+        for directory in directories:
+            if _globs_into_copy(directory):
+                problems.append(f"{where}: updates[{index}] ({ecosystem}) has the directories glob {directory}, "
+                                f"which reaches into {VENDOR}/; exclude-paths may not exclude it (GitHub reads "
+                                "them relative to each matched directory): list the directories instead")
+        wanted = wanted_exclusions(ecosystem, entry)
         missing = [p for p in wanted if p not in _strings(_node_value(entry, "exclude-paths"))]
         if missing:
             problems.append(f"{where}: updates[{index}] ({ecosystem}) would scan the installed copy: add "
@@ -3184,13 +3228,13 @@ def exclude_vendored(text):
     the installed copy, edited in place (comments, order and other entries are
     kept), and what was changed, as lines. An entry written in flow style
     (`- {package-ecosystem: pip, ...}`) is left alone and reported."""
+    import yaml
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     edits, changes = [], []  # (line index, new lines, whether they replace that line)
     for index, ecosystem, entry in dependabot_updates(text):
-        wanted = DEPENDABOT_EXCLUDE.get(ecosystem)
-        if wanted is None:
+        if ecosystem not in DEPENDABOT_EXCLUDE:
             continue
         # A directory inside the copy is there only to scan it, which
         # exclude-paths cannot undo: drop it from a block list that keeps others.
@@ -3205,13 +3249,19 @@ def exclude_vendored(text):
                                f"{', '.join(i.value for i in inside)} (inside the installed copy)")
         node = _node_value(entry, "exclude-paths")
         have = _strings(node)
-        missing = [p for p in wanted if p not in have]
+        missing = [p for p in wanted_exclusions(ecosystem, entry) if p not in have]
         if not missing:
             continue
         what = f"updates[{index}] ({ecosystem}): exclude-paths += {', '.join(missing)}"
         if entry.flow_style:
             changes.append(f"left updates[{index}] ({ecosystem}) alone: it is written in flow style; add "
                            f"{', '.join(missing)} to its exclude-paths by hand")
+            continue
+        key = next((k for k, _ in entry.value if getattr(k, "value", None) == "exclude-paths"), None)
+        if key is not None and _alias_or_anchor(lines, key):
+            # Shared with other entries (&anchor / *alias): an edit here changes them too, or breaks them.
+            changes.append(f"left updates[{index}] ({ecosystem}) alone: its exclude-paths is a YAML anchor or "
+                           f"alias; add {', '.join(missing)} by hand")
             continue
         if node is None:
             # A new key, after the entry's package-ecosystem line, at its indent.
@@ -3238,7 +3288,14 @@ def exclude_vendored(text):
         changes.append(what)
     for at, block, replace in sorted(edits, key=lambda e: e[0], reverse=True):
         lines[at:at + 1 if replace else at] = block
-    return "".join(lines), changes
+    edited = "".join(lines)
+    try:
+        yaml.safe_load(edited)
+    except yaml.YAMLError as error:
+        # Never write a configuration Dependabot cannot read.
+        return text, [f"left the file alone: the edit would not be valid YAML ({error.__class__.__name__}); "
+                      f"exclude {VENDOR}/** from its github-actions and pip entries by hand"]
+    return edited, changes
 
 
 def dependabot_ecosystems(target):
@@ -3305,7 +3362,9 @@ def install_dependabot(target):
         return None, [f"left {name} alone: it is not YAML; exclude {VENDOR}/** from its github-actions and pip "
                       "entries by hand"]
     lines = [f"{name}: {line}" for line in changes]
-    lines += [f"{name}: {p.split(': ', 1)[1]}" for p in dependabot_problems(edited, name) if "inside the" in p]
+    # What the edit could not fix (a directory inside the copy, a glob into it), from check's warnings.
+    lines += [f"{name}: {p.split(': ', 1)[1]}" for p in dependabot_problems(edited, name)
+              if "inside the installed copy" in p or "directories glob" in p]
     if edited != text:
         path.write_text(edited, encoding="utf-8")
         return name, lines

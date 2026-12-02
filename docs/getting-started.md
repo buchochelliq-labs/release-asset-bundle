@@ -215,8 +215,8 @@ never pass: `vendored` refuses any edit to the copy.
 
 `install` edits `.github/dependabot.yml` (or `.github/dependabot.yaml`) line by
 line, keeping comments and the other entries, and adds Dependabot's
-`exclude-paths` (globs from the repository root) to the entries of the two
-ecosystems that can read a file of the copy:
+`exclude-paths` to the entries of the two ecosystems that can read a file of
+the copy:
 
 | Ecosystem | Reads | `install` adds to `exclude-paths` |
 |---|---|---|
@@ -233,6 +233,12 @@ ecosystems that can read a file of the copy:
       - ".github/workflows/rab-build.yml"
 ```
 
+GitHub's options reference reads `exclude-paths` relative to the entry's
+`directory`, while its 2025 changelog says relative to the repository root.
+`install` writes patterns that hold either way: the root-relative ones above,
+and for an entry whose directory contains them, the same made relative to it
+(`directory: /.github` also gets `rab/**`).
+
 Other ecosystems (`cargo`, `npm`, `docker`, ...) read nothing rab installs
 and are left as they are. Installing again changes nothing once the paths are
 there. Where `exclude-paths` cannot help, `install` says what to do:
@@ -241,8 +247,13 @@ there. Where `exclude-paths` cannot help, `install` says what to do:
   /.github/rab/publish-pypi`, or `/.github/rab/gate` in `directories`) is
   there only to scan it. `install` drops such a directory from a
   `directories` list that names others, and otherwise asks you to remove it;
+- a `directories` glob that reaches into the copy (`/**`, `/.github/**`):
+  each directory it matches would need its own pattern, so list the
+  directories instead;
 - an entry written in flow style (`- {package-ecosystem: pip, ...}`) cannot
-  take a new line: add the paths by hand.
+  take a new line, and an `exclude-paths` that is a YAML anchor or alias is
+  shared with other entries: add the paths by hand. `install` never writes a
+  file that would not parse.
 
 A repository with no Dependabot configuration gets a minimal one, with a
 weekly entry for each such ecosystem its own files are in (`github-actions`
