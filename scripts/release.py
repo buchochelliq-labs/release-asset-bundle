@@ -3551,46 +3551,52 @@ def verify_site(site, directory, base_url, fetch=site_fetch, waits=None, sleep=t
                        f"on the target, at most {VERIFY_TIMEOUT_MAX} s)")
 
 
-def artifacts_fetch(url):
+def artifacts_fetch(url, timeout=30):
     """(status, JSON or None) of a GET on the GitHub API, with GITHUB_TOKEN
-    (or GH_TOKEN) when set."""
+    (or GH_TOKEN) when set. Any failure to get an answer, a stalled response
+    included, is (0, None): the caller's check is best effort."""
     headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28"}
     if token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     try:
-        with urlopen(Request(url, headers=headers), timeout=30) as response:
+        with urlopen(Request(url, headers=headers), timeout=timeout) as response:
             return response.status, json.loads(response.read())
     except HTTPError as error:
         return error.code, None
-    except (URLError, ValueError):
+    except (OSError, ValueError):  # URLError, TimeoutError, a reset connection, a body that is not JSON
         return 0, None
 
 
 def wait_for_artifact(name, repository, run_id, api="https://api.github.com", fetch=artifacts_fetch,
-                      timeout=120, delay=5, sleep=time.sleep):
+                      timeout=120, delay=5, sleep=time.sleep, clock=time.monotonic):
     """Wait until the workflow run lists the artifact `name`, so that
     deploy-pages, which looks it up right after upload-pages-artifact, finds
     it (GitHub's listing can lag an upload by seconds). Returns (listed,
     message). Best effort: a token that cannot list artifacts, or a listing
-    that stays empty, is reported and the deploy goes ahead."""
+    that stays empty, is reported and the deploy goes ahead. `timeout` bounds
+    the whole wait, requests included: each request gets at most what is left
+    of it, so a slow API cannot hold the deploy back longer."""
     url = (f"{api.rstrip('/')}/repos/{repository}/actions/runs/{quote(str(run_id))}/artifacts"
            f"?name={quote(name)}&per_page=100")
-    waited = 0
+    start = clock()
+
+    def left():
+        return timeout - (clock() - start)
+
     while True:
-        status, data = fetch(url)
+        status, data = fetch(url, timeout=max(1, min(30, left())))
+        waited = round(clock() - start)
         if status in (401, 403, 404):
             return False, (f"cannot list run {run_id}'s artifacts (HTTP {status}; the job needs `actions: read`): "
                            f"deploying without waiting for {name}")
         artifacts = data.get("artifacts", []) if status == 200 and isinstance(data, dict) else []
         if any(a.get("name") == name and not a.get("expired") for a in artifacts if isinstance(a, dict)):
             return True, f"run {run_id} lists artifact {name}" + (f" (after {waited} s)" if waited else "")
-        if waited >= timeout:
+        if left() <= 0:
             problem = f"HTTP {status}" if status != 200 else "not listed"
             return False, f"artifact {name}: {problem} after {waited} s; deploying anyway"
-        wait = min(delay, timeout - waited)
-        sleep(wait)
-        waited += wait
+        sleep(min(delay, left()))
 
 
 def deploy_site(site, target, base, directory=None, url=None, verify=True):

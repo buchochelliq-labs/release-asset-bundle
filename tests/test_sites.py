@@ -513,16 +513,23 @@ class WaitForArtifact(unittest.TestCase):
     second after uploading, and deploy-pages found only the earlier artifact."""
 
     def setUp(self):
-        self.slept, self.urls = [], []
+        self.slept, self.urls, self.timeouts, self.now = [], [], [], 0.0
 
-    def wait(self, answers, timeout=20):
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def wait(self, answers, timeout=20, request_takes=0.0):
         answers = iter(answers)
 
-        def fetch(url):
+        def fetch(url, timeout):
             self.urls.append(url)
+            self.timeouts.append(timeout)
+            self.now += request_takes
             return next(answers)
         return release.wait_for_artifact("github-pages", "o/r", "46875432942", "https://api.example.com/",
-                                         fetch=fetch, timeout=timeout, delay=5, sleep=self.slept.append)
+                                         fetch=fetch, timeout=timeout, delay=5, sleep=self.sleep,
+                                         clock=lambda: self.now)
 
     def test_waits_until_the_run_lists_the_artifact(self):
         site_docs = {"name": "site-docs", "expired": False}
@@ -549,6 +556,20 @@ class WaitForArtifact(unittest.TestCase):
         self.assertFalse(listed)
         self.assertIn("the job needs `actions: read`", message)
         self.assertEqual(self.slept, [])
+
+    def test_slow_requests_count_against_the_timeout(self):
+        # Requests that take 29 s each: the wait still ends at its 120 s, not
+        # after 25 requests and 845 s, and no request may outlast what is left.
+        listed, message = self.wait([(502, None)] * 10, timeout=120, request_takes=29)
+        self.assertFalse(listed)
+        self.assertLessEqual(self.now, 120 + 30)
+        self.assertEqual(len(self.urls), 4)
+        self.assertTrue(all(1 <= t <= 30 for t in self.timeouts))
+        self.assertIn("deploying anyway", message)
+
+    def test_a_stalled_response_is_an_unsuccessful_fetch(self):
+        with mock.patch.object(release, "urlopen", side_effect=TimeoutError("The read operation timed out")):
+            self.assertEqual(release.artifacts_fetch("https://api.example.com/x", timeout=1), (0, None))
 
     def test_an_expired_artifact_of_that_name_is_not_it(self):
         listed, _ = self.wait([(200, {"artifacts": [{"name": "github-pages", "expired": True}]})] * 2, timeout=5)

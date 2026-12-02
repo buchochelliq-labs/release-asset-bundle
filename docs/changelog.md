@@ -56,7 +56,8 @@ different step:
   find the artifact yet (*No artifacts named "github-pages" were found for
   this workflow run*). The action now waits until the run lists the artifact
   (the new `site wait-artifact`, with `actions: read`; without it, a warning
-  and no wait), and runs `deploy-pages` up to three times, 20 then 30 seconds
+  and no wait; its 120-second budget includes the time requests take, and a
+  stalled response only ends the wait early), and runs `deploy-pages` up to three times, 20 then 30 seconds
   apart, when an attempt fails quickly as that lookup does. An attempt that
   fails after two minutes is not retried.
 - `site verify` gave up after a minute while Pages still served the previous
