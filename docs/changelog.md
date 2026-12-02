@@ -46,6 +46,17 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
+### Unreleased
+
+**Fixed: GitHub Pages deploys failed `verify` while Pages was still switching.**
+After `deploy-pages` reported success, rs-rich-cli's docs kept serving the old
+`index.html` for more than five minutes, past the cache-busting query (the CDN
+reported a miss: Pages' own servers had not switched yet), and served the new
+one within fifteen. The five-minute window failed both deploys of the day
+although the site was right minutes later. GitHub Pages' default
+`verify_timeout` is now 900 seconds (33 tries, still backing off to 30 s apart);
+a target's own `verify_timeout` still replaces it, up to 1800.
+
 ### v2.4.1
 
 **Fixed: `deploy-site` failed GitHub Pages deploys on timing.** Two

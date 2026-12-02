@@ -3208,10 +3208,12 @@ class GitHubPages(SiteHost):
     kind = "github-pages"
     optional = frozenset({"url"})
     applies_headers = False
-    # Pages can take minutes to switch to a new deploy after deploy-pages
-    # reports success (rs-rich-cli's docs still served the old index.html a
-    # minute after one): wait up to five, backing off to 30 s between tries.
-    verify_timeout = 300
+    # Pages can take many minutes to switch to a new deploy after
+    # deploy-pages reports success: rs-rich-cli's docs served the old
+    # index.html for more than five (runs 46933297752 and 46935629640, each
+    # past the cache-busting query, where the CDN reported a miss) and the new
+    # one within fifteen. Wait up to fifteen, backing off to 30 s between tries.
+    verify_timeout = 900
     verify_delay = 5
     verify_max_delay = 30
 

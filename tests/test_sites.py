@@ -114,7 +114,7 @@ class Descriptor(unittest.TestCase):
                                             {"kind": "cloudflare", "project": "docs", "verify_timeout": 0}]), [])
         for bad in (-1, 1801, 1.5, "300", True, None):
             message = ("site docs target github-pages: verify_timeout is how long `verify` waits for the host to "
-                       "serve the deploy, in whole seconds, 0 to 1800 (github-pages's default: 300)")
+                       "serve the deploy, in whole seconds, 0 to 1800 (github-pages's default: 900)")
             self.assertEqual(errors_of(targets=[{"kind": "github-pages", "verify_timeout": bad}]), [message], bad)
         self.assertIn("(cloudflare's default: 60)",
                       errors_of(targets=[{"kind": "cloudflare", "project": "d", "verify_timeout": 9999}])[0])
@@ -456,19 +456,20 @@ class Verify(unittest.TestCase):
         pages = release.target_verify_waits({"kind": "github-pages"})
         self.assertEqual(sum(cloudflare), 60, "Cloudflare keeps about a minute, 6 s apart")
         self.assertEqual(set(cloudflare), {6})
-        self.assertEqual(sum(pages), 300, "Pages can take minutes to switch to a new deploy")
+        self.assertEqual(sum(pages), 900, "Pages can take many minutes to switch to a new deploy")
         self.assertEqual(pages[0], 5)
         self.assertEqual(max(pages), 30)
         self.assertEqual(sum(release.target_verify_waits({"kind": "github-pages", "verify_timeout": 600})), 600)
         self.assertEqual(release.target_verify_waits({"kind": "cloudflare", "verify_timeout": 0}), [])
 
-    def test_pages_switching_after_a_few_minutes_passes(self):
-        # rs-rich-cli run 46841994778: Pages served the old index.html a minute
-        # after deploy-pages succeeded. Here it switches at four minutes.
+    def test_pages_switching_after_several_minutes_passes(self):
+        # rs-rich-cli runs 46933297752 and 46935629640: Pages served the old
+        # index.html for more than five minutes after deploy-pages succeeded,
+        # and the new one within fifteen. Here it switches at ten minutes.
         clock = []
 
         def fetch(url):
-            new = sum(clock) >= 240
+            new = sum(clock) >= 600
             if "index.json.minisig" in url:
                 return 200, b"sig\n" if new else b"old sig\n"
             return 200, b'{"plugins": []}\n' if new else b"old\n"
@@ -477,10 +478,10 @@ class Verify(unittest.TestCase):
         lines = release.verify_site(self.site, self.built, "https://m.example.com", fetch=fetch, waits=waits,
                                     sleep=clock.append, progress=said.append)
         self.assertEqual(len(lines), 2)
-        self.assertGreaterEqual(sum(clock), 240)
-        self.assertLess(sum(clock), 300)
+        self.assertGreaterEqual(sum(clock), 600)
+        self.assertLess(sum(clock), 900)
         self.assertEqual(len(said), len(clock), "a line before each wait, so a long wait is not silent")
-        self.assertIn("index.json, index.json.minisig not yet as built (try 1 of 13); trying again in 5 s", said[0])
+        self.assertIn("index.json, index.json.minisig not yet as built (try 1 of 33); trying again in 5 s", said[0])
         # The window Cloudflare keeps (about a minute) would have failed.
         clock.clear()
         with self.assertRaises(RuntimeError) as caught:
