@@ -472,7 +472,10 @@ class Command(unittest.TestCase):
     def test_errors_name_the_fix(self):
         self.assertEqual(self.main("site", "plan", "--site", "nope")[2],
                          "error: rab.yml has no site 'nope' (its sites: marketplace)\n")
-        self.assertEqual(self.main("site", "verify", "--site", "marketplace", "--target", "github-pages")[2],
+        # Without GITHUB_REPOSITORY (outside Actions) GitHub Pages has no address to derive; in Actions
+        # it is always set, so clear it here or the test depends on where it runs.
+        self.assertEqual(self.main("site", "verify", "--site", "marketplace", "--target", "github-pages",
+                                   env={"GITHUB_REPOSITORY": ""})[2],
                          "error: site marketplace (github-pages): pass --url; the address is known only once "
                          "deployed\n")
         (self.repo / "rab.yml").write_text(site_yaml(targets=[{"kind": "s3"}]))
