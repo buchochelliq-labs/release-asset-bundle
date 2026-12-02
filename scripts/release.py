@@ -79,6 +79,23 @@ Commands (the gate action, in CI):
                 its commit, the run, and each package's outcome, files and
                 registry URL. The workflow's last job writes it, always.
 
+Commands (sites: static sites deployed to hosts, from rab.yml's `sites:`):
+    site plan [--site S] [--target T]
+                what each target gets, as JSON: the host's rendered files
+                (Cloudflare's _headers) and config (the wrangler config).
+    site build --site S
+                run the site's `build`; print its directory.
+    site render --site S --target T --dir DIR
+                write the host's files into DIR, and a wrangler config to a
+                temporary directory (Cloudflare).
+    site deploy --site S --target T [--dir DIR] [--url URL] [--no-verify]
+                build (unless --dir), render, deploy and verify. Cloudflare
+                runs `wrangler deploy` with CLOUDFLARE_API_TOKEN and
+                CLOUDFLARE_ACCOUNT_ID from the environment; GitHub Pages
+                deploys from the deploy-site action.
+    site verify --site S --target T [--dir DIR] [--url URL]
+                fetch each `verify` file back and compare its SHA-256.
+
 Commands (installing):
     install     from a rab checkout, copy the kit into the repository you
                 are in: .github/rab/ (this script and the actions) and
@@ -156,6 +173,7 @@ import os
 import posixpath
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -167,7 +185,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 CONFIG = "rab.yml"
 # release-kit 1.x's name for it: still read, with a warning, until rab 3.0.0.
 OLD_CONFIG = "release-kit.yml"
@@ -313,7 +331,7 @@ def parse_config(text):
         raise RuntimeError(f"release.py reads {CONFIG} with PyYAML: pip install pyyaml") from None
     data = yaml.safe_load(text) or {}
     if not isinstance(data, dict):
-        raise ValueError(f"{CONFIG} must be a mapping with `packages:`")
+        raise ValueError(f"{CONFIG} must be a mapping with `packages:` (and/or `sites:`)")
     return data
 
 
@@ -321,6 +339,9 @@ def load(read):
     data = parse_config(read_config(read)[1])
     entries = data.get("packages") or []
     if not entries:
+        if data.get("sites"):
+            raise ValueError(f"{CONFIG} lists no packages, only sites: there is nothing to release "
+                             "(deploy the sites with `release.py site deploy`)")
         raise ValueError(f"{CONFIG} lists no packages")
     packages = []
     for entry in entries:
@@ -530,8 +551,14 @@ def check(read):
     """Every way rab.yml can disagree with the repository, as messages."""
     data = config_data(read)
     extra = index_errors(data, read) if data else []
-    if without_packages(data):
-        return extra  # a rab.yml with only indexes (or sites)
+    try:
+        data = parse_config(read_config(read)[1])
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError):
+        data = {}
+    site_problems = site_errors(data.get("sites")) if isinstance(data, dict) else []
+    if isinstance(data, dict) and not data.get("packages") and (data.get("sites") is not None
+                                                                 or data.get("indexes") is not None):
+        return extra + site_problems  # a repository that only signs indexes or deploys sites
     try:
         release = load(read)
     except (ValueError, tomllib.TOMLDecodeError, KeyError) as error:
@@ -574,7 +601,7 @@ def check(read):
             index = position.get((package.registry, dependency))
             if index is not None and index > position[(package.registry, package.name)]:
                 errors.append(f"{package.name} is listed before {dependency}, which it depends on")
-    return errors + extra
+    return errors + extra + site_problems
 
 
 def sync(read=None, path=None):
@@ -2946,6 +2973,606 @@ def publish_dry_run(release, base, runner=None):
 
 
 # ---------------------------------------------------------------------------
+# Sites: static sites a repository deploys (rab.yml's `sites:`), each to one
+# or more hosts. The descriptor is host-neutral; each host kind is one class
+# in SITE_HOSTS that checks its target's fields, renders the host's own files
+# (Cloudflare's `_headers`), deploys, and says where the site is served.
+
+SITE_KEYS = {"name", "root", "build", "cache", "headers", "verify", "targets"}
+SITE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+# A path pattern: from the site's root, with at most one `*`, which matches
+# any characters, `/` included (as Cloudflare's splat does). No `:placeholder`,
+# query or fragment: every host must be able to read it the same way.
+SITE_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()+,;=@%/*-]*")
+HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# A key that names a credential, anywhere under `sites:` (header names too).
+SECRET_KEY = re.compile(r"token|secret|passw|api[_-]?key|credential|private[_-]?key|account[_-]?id|"
+                        r"authorization|cookie", re.I)
+# Written at the top of every file rab renders into a built directory, so a
+# render can tell its own files (which it replaces) from the site's (which it
+# refuses to overwrite).
+RENDERED = "# Written by rab (release.py site render) from rab.yml; do not edit."
+RENDERED_FILES = ("_headers",)  # every name a host renders: rab's own copies are removed for other hosts
+# The deploy-site action installs wrangler from deploy-site/package-lock.json
+# and passes it in RAB_WRANGLER; `npx wrangler@WRANGLER_VERSION` (the same
+# version, a test checks) is for running `site deploy` by hand.
+WRANGLER_VERSION = "4.169.1"
+WRANGLER_ENV = "RAB_WRANGLER"  # the wrangler command to run instead (the action's locked install, tests)
+# The Workers runtime date the Worker is deployed with: it only serves static
+# assets, so the date changes nothing it does; moved with WRANGLER_VERSION.
+COMPATIBILITY_DATE = "2026-11-01"
+CLOUDFLARE_ENV = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID")
+
+
+@dataclass(frozen=True)
+class Site:
+    name: str
+    root: str
+    build: str = ""
+    cache: tuple = ()
+    headers: tuple = ()
+    verify: tuple = ()
+    targets: tuple = ()
+
+    def target(self, name):
+        for target in self.targets:
+            if target_name(target) == name:
+                return target
+        names = ", ".join(target_name(t) for t in self.targets)
+        raise ValueError(f"site {self.name} has no target {name!r} (its targets: {names})")
+
+
+def target_name(target):
+    return target.get("name") or target.get("kind")
+
+
+def pattern_regex(pattern):
+    return re.compile(re.escape(pattern).replace(r"\*", ".*"))
+
+
+def patterns_overlap(first, second):
+    """Whether some path matches both patterns (each with at most one `*`)."""
+    if "*" not in first or "*" not in second:
+        literal, other = (first, second) if "*" not in first else (second, first)
+        return bool(pattern_regex(other).fullmatch(literal))
+    head1, tail1 = first.split("*")
+    head2, tail2 = second.split("*")
+    return (head1.startswith(head2) or head2.startswith(head1)) and (tail1.endswith(tail2) or tail2.endswith(tail1))
+
+
+def cache_control(entry):
+    """A `cache:` entry as a Cache-Control value."""
+    if entry["max_age"] == 0:
+        return "public, max-age=0, must-revalidate"
+    return f"public, max-age={entry['max_age']}" + (", immutable" if entry.get("immutable") else "")
+
+
+def header_rules(site):
+    """[(path pattern, {header: value})] from `cache` and `headers`, in the
+    order the patterns first appear. `check` has made sure no two rules that
+    can match one path set the same header, so the order changes nothing."""
+    rules = {}
+    for entry in site.cache:
+        rules.setdefault(entry["path"], {})["Cache-Control"] = cache_control(entry)
+    for entry in site.headers:
+        rules.setdefault(entry["path"], {}).update(entry["set"])
+    return list(rules.items())
+
+
+def headers_file(site):
+    """Cloudflare's `_headers` for the site, or '' when it sets no header."""
+    rules = header_rules(site)
+    if not rules:
+        return ""
+    lines = [RENDERED]
+    for path, values in rules:
+        lines += ["", path] + [f"  {name}: {value}" for name, value in values.items()]
+    return "\n".join(lines) + "\n"
+
+
+class SiteHost:
+    """One kind of host. To add one (Fastly, S3, Bunny, ...), subclass this,
+    list its target fields, and add it to SITE_HOSTS: the descriptor, `check`,
+    `site plan|render|deploy|verify` and the deploy-site action take it from
+    there. See docs/sites.md, "Adding a host"."""
+
+    kind = ""
+    required = frozenset()    # target fields besides `kind` (and the optional `name`)
+    optional = frozenset()
+    applies_headers = True    # whether the host serves `cache` and `headers`
+
+    def target_errors(self, where, target):
+        """What is wrong with this target's own fields, as messages."""
+        return []
+
+    def files(self, site, target):
+        """{name: text}: the files the host reads from the built directory."""
+        return {}
+
+    def plan(self, site, target, directory):
+        """What `site plan` shows beyond the files: the host's own config."""
+        return {}
+
+    def deploy(self, site, target, directory):
+        """Deploy `directory`; returns the URL the site is served at."""
+        raise NotImplementedError
+
+    def url(self, site, target):
+        """The URL the site is served at, when it is known without deploying."""
+        return None
+
+
+class Cloudflare(SiteHost):
+    """Cloudflare Workers static assets: an assets-only Worker named `project`,
+    deployed with `wrangler deploy`, on `domain` as a Custom Domain when given
+    (else on its workers.dev URL). `_headers` carries `cache` and `headers`."""
+
+    kind = "cloudflare"
+    required = frozenset({"project"})
+    optional = frozenset({"domain"})
+
+    def target_errors(self, where, target):
+        errors = []
+        project = target.get("project")
+        if "project" in target and not (isinstance(project, str) and len(project) <= 63
+                                        and re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", project)):
+            errors.append(f"{where}: project is a Worker name: lowercase letters, digits and dashes, "
+                          "at most 63 characters")
+        domain = target.get("domain")
+        if "domain" in target and not (isinstance(domain, str) and re.fullmatch(
+                r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", domain)):
+            errors.append(f"{where}: domain is a host name, e.g. docs.example.com (no scheme, path or port)")
+        return errors
+
+    def files(self, site, target):
+        # wrangler reads `_headers` from the assets directory and does not
+        # upload it as an asset.
+        headers = headers_file(site)
+        return {"_headers": headers} if headers else {}
+
+    def wrangler_config(self, site, target, directory):
+        config = {
+            "name": target["project"],
+            "compatibility_date": COMPATIBILITY_DATE,
+            "assets": {"directory": str(Path(directory).resolve()), "html_handling": "auto-trailing-slash",
+                       "not_found_handling": "404-page"},
+            "workers_dev": not target.get("domain"),
+            "preview_urls": False,
+        }
+        if target.get("domain"):
+            config["routes"] = [{"pattern": target["domain"], "custom_domain": True}]
+        return config
+
+    def command(self, config_path):
+        override = os.environ.get(WRANGLER_ENV)
+        wrangler = shlex.split(override) if override else ["npx", "--yes", f"wrangler@{WRANGLER_VERSION}"]
+        return [*wrangler, "deploy", "--config", str(config_path)]
+
+    def plan(self, site, target, directory):
+        return {"wrangler": self.wrangler_config(site, target, directory),
+                "command": self.command("<temporary>/wrangler.json")}
+
+    def deploy(self, site, target, directory):
+        missing = [name for name in CLOUDFLARE_ENV if not os.environ.get(name)]
+        if missing:
+            raise RuntimeError(f"site {site.name}: set {' and '.join(missing)} in the environment to deploy to "
+                               "Cloudflare (from the environment's secrets; never in rab.yml)")
+        with tempfile.TemporaryDirectory(prefix="rab-wrangler-") as temporary:
+            config_path = Path(temporary) / "wrangler.json"
+            config_path.write_text(json.dumps(self.wrangler_config(site, target, directory), indent=2) + "\n",
+                                   encoding="utf-8")
+            command = self.command(config_path)
+            print(f"$ {' '.join(command)}", flush=True)
+            # The credentials reach wrangler through the environment only.
+            result = subprocess.run(command, cwd=temporary, env=dict(os.environ), text=True, encoding="utf-8",
+                                    errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(result.stdout, end="", flush=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"site {site.name}: wrangler deploy failed (exit {result.returncode}); "
+                               "its output is above")
+        if target.get("domain"):
+            return f"https://{target['domain']}/"
+        found = re.search(r"https://[A-Za-z0-9.-]+\.workers\.dev\b", result.stdout)
+        if not found:
+            raise RuntimeError(f"site {site.name}: wrangler reported no workers.dev URL to verify against; "
+                               "give the target a domain, or check the Worker's workers.dev route")
+        return found[0] + "/"
+
+    def url(self, site, target):
+        return f"https://{target['domain']}/" if target.get("domain") else None
+
+
+class GitHubPages(SiteHost):
+    """GitHub Pages, from a workflow: actions/upload-pages-artifact and
+    actions/deploy-pages (the deploy-site action). Pages sets its own
+    Cache-Control and takes no `_headers`: `cache` and `headers` are ignored."""
+
+    kind = "github-pages"
+    optional = frozenset({"url"})
+    applies_headers = False
+
+    def target_errors(self, where, target):
+        url = target.get("url")
+        if "url" in target and not (isinstance(url, str) and re.fullmatch(r"https://[^\s/?#]+(/[^\s?#]*)?", url)):
+            return [f"{where}: url is the site's https:// address, e.g. https://docs.example.com/"]
+        return []
+
+    def deploy(self, site, target, directory):
+        raise RuntimeError(f"site {site.name}: GitHub Pages deploys from a workflow, with an OIDC token: use the "
+                           "deploy-site action (it uploads the directory with actions/upload-pages-artifact, "
+                           "deploys it with actions/deploy-pages, then runs `site verify`)")
+
+    def url(self, site, target):
+        if target.get("url"):
+            return target["url"].rstrip("/") + "/"
+        repo = os.environ.get("GITHUB_REPOSITORY", "")
+        if "/" not in repo:
+            return None
+        owner, name = repo.split("/", 1)
+        if name.lower() == f"{owner.lower()}.github.io":
+            return f"https://{owner.lower()}.github.io/"
+        return f"https://{owner.lower()}.github.io/{name}/"
+
+
+SITE_HOSTS = {host.kind: host for host in (Cloudflare(), GitHubPages())}
+
+
+def secret_keys(value, where):
+    """Keys under `sites:` that name a credential, as messages."""
+    found = []
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if isinstance(key, str) and SECRET_KEY.search(key):
+                found.append(f"{where}: {key} looks like a credential; credentials come from the environment "
+                             f"(for Cloudflare, {' and '.join(CLOUDFLARE_ENV)}), never from {CONFIG}")
+            found += secret_keys(inner, f"{where}.{key}")
+    elif isinstance(value, list):
+        for index, inner in enumerate(value):
+            found += secret_keys(inner, f"{where}[{index}]")
+    return found
+
+
+def path_errors(where, path):
+    if not isinstance(path, str) or not SITE_PATH.fullmatch(path):
+        return [f"{where}: path {path!r} is a pattern from the site's root, e.g. /index.json or /packages/*.json "
+                "(letters, digits, ./_-~ and at most one *)"]
+    if path.count("*") > 1:
+        return [f"{where}: path {path} has more than one *; a host matches one"]
+    return []
+
+
+def site_errors(entries):
+    """Every way `sites:` can be wrong, as messages."""
+    if entries is None:
+        return []
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return ["sites must be a list of mappings (name, root, targets)"]
+    errors = secret_keys(entries, "sites")
+    if errors:
+        return errors
+    seen = set()
+    for index, entry in enumerate(entries):
+        name = entry.get("name")
+        where = f"site {name}" if isinstance(name, str) else f"sites[{index}]"
+        if not (isinstance(name, str) and SITE_NAME.fullmatch(name)):
+            errors.append(f"{where}: name is lowercase letters, digits, - and _ (e.g. docs)")
+        elif name in seen:
+            errors.append(f"{where}: listed twice")
+        seen.add(name)
+        if unknown := entry.keys() - SITE_KEYS:
+            errors.append(f"{where}: does not take {', '.join(sorted(map(str, unknown)))}")
+        site_root = entry.get("root")
+        if not isinstance(site_root, str) or not site_root.strip():
+            errors.append(f"{where}: root is the built directory, from the repository root (e.g. _site)")
+        elif PurePosixPath(site_root).is_absolute() or ".." in PurePosixPath(site_root).parts:
+            errors.append(f"{where}: root {site_root} must be inside the repository (a relative path, no ..)")
+        elif PurePosixPath(site_root) == PurePosixPath("."):
+            errors.append(f"{where}: root is the built directory, not the repository itself")
+        if "build" in entry and not (isinstance(entry["build"], str) and entry["build"].strip()):
+            errors.append(f"{where}: build is a bash command that writes the site into its root")
+        cache = entry.get("cache") or []
+        if not isinstance(cache, list) or not all(isinstance(c, dict) for c in cache):
+            errors.append(f"{where}: cache is a list of {{path, max_age, immutable}}")
+            cache = []
+        for rule in cache:
+            if unknown := rule.keys() - {"path", "max_age", "immutable"}:
+                errors.append(f"{where}: a cache rule does not take {', '.join(sorted(map(str, unknown)))}")
+            errors += path_errors(where, rule.get("path"))
+            age = rule.get("max_age")
+            if isinstance(age, bool) or not isinstance(age, int) or not 0 <= age <= 31536000:
+                errors.append(f"{where}: cache for {rule.get('path')}: max_age is whole seconds, 0 to 31536000 "
+                              "(a year)")
+            if "immutable" in rule and not isinstance(rule["immutable"], bool):
+                errors.append(f"{where}: cache for {rule.get('path')}: immutable is true or false")
+            if rule.get("immutable") and age == 0:
+                errors.append(f"{where}: cache for {rule.get('path')}: immutable needs a max_age")
+        headers = entry.get("headers") or []
+        if not isinstance(headers, list) or not all(isinstance(h, dict) for h in headers):
+            errors.append(f"{where}: headers is a list of {{path, set: {{Header: value}}}}")
+            headers = []
+        for rule in headers:
+            if unknown := rule.keys() - {"path", "set"}:
+                errors.append(f"{where}: a headers rule does not take {', '.join(sorted(map(str, unknown)))}")
+            errors += path_errors(where, rule.get("path"))
+            values = rule.get("set")
+            if not isinstance(values, dict) or not values:
+                errors.append(f"{where}: headers for {rule.get('path')}: set is a mapping of header to value")
+                continue
+            for header, value in values.items():
+                if not (isinstance(header, str) and HEADER_NAME.fullmatch(header)):
+                    errors.append(f"{where}: {header!r} is not a header name")
+                elif header.lower() == "cache-control":
+                    errors.append(f"{where}: set Cache-Control with `cache:`, not `headers:`")
+                if not isinstance(value, str) or not value.strip() or re.search(r"[\x00-\x1f\x7f]", value):
+                    errors.append(f"{where}: {header}'s value is one line of text (quote it)")
+        # Hosts add up the headers of every rule that matches a path (Cloudflare
+        # joins two values of one header with a comma): refuse two rules that
+        # can match one path and set the same header.
+        sets = [(r["path"], "cache-control") for r in cache if isinstance(r.get("path"), str)]
+        sets += [(r["path"], h.lower()) for r in headers if isinstance(r.get("path"), str)
+                 and isinstance(r.get("set"), dict) for h in r["set"] if isinstance(h, str)]
+        for i, (path, header) in enumerate(sets):
+            for other, other_header in sets[i + 1:]:
+                if header == other_header and patterns_overlap(path, other):
+                    label = "cache" if header == "cache-control" else header
+                    errors.append(f"{where}: {path} and {other} can match the same path and both set {label}; "
+                                  "make the patterns disjoint (hosts add the two together)")
+        verify = entry.get("verify") or []
+        if not isinstance(verify, list) or not all(isinstance(v, str) for v in verify):
+            errors.append(f"{where}: verify is a list of files in the built directory, e.g. [index.html]")
+        else:
+            for file in verify:
+                pure = PurePosixPath(file)
+                if not file or pure.is_absolute() or ".." in pure.parts or "*" in file or file.endswith("/"):
+                    errors.append(f"{where}: verify {file!r} is a file's path inside the built directory "
+                                  "(e.g. index.json)")
+        targets = entry.get("targets")
+        if not isinstance(targets, list) or not targets or not all(isinstance(t, dict) for t in targets):
+            errors.append(f"{where}: targets is a list of hosts, e.g. [{{kind: github-pages}}]")
+            continue
+        names = set()
+        for target in targets:
+            kind = target.get("kind")
+            label = f"{where} target {target_name(target)}"
+            host = SITE_HOSTS.get(kind)
+            if host is None:
+                errors.append(f"{where}: unknown target kind {kind!r} (use {', '.join(SITE_HOSTS)})")
+                continue
+            tname = target_name(target)
+            if not (isinstance(tname, str) and SITE_NAME.fullmatch(tname)):
+                errors.append(f"{label}: name is lowercase letters, digits, - and _")
+            elif tname in names:
+                errors.append(f"{where}: two targets are named {tname}; give one a `name:`")
+            names.add(tname)
+            if missing := host.required - target.keys():
+                errors.append(f"{label}: {kind} needs {', '.join(sorted(missing))}")
+            if unknown := target.keys() - host.required - host.optional - {"kind", "name"}:
+                errors.append(f"{label}: {kind} does not take {', '.join(sorted(map(str, unknown)))}")
+            errors += host.target_errors(label, target)
+    return errors
+
+
+def site_entries(read):
+    """The raw `sites:` of rab.yml, or None."""
+    return parse_config(read_config(read)[1]).get("sites")
+
+
+def load_sites(read):
+    entries = site_entries(read)
+    if errors := site_errors(entries):
+        raise ValueError("\n".join(errors))
+    return [Site(e["name"], e["root"].rstrip("/"), e.get("build", ""), tuple(e.get("cache") or ()),
+                 tuple(e.get("headers") or ()), tuple(e.get("verify") or ()), tuple(e["targets"]))
+            for e in entries or []]
+
+
+def find_site(read, name):
+    sites = load_sites(read)
+    if not sites:
+        raise ValueError(f"{CONFIG} declares no sites")
+    for site in sites:
+        if site.name == name:
+            return site
+    raise ValueError(f"{CONFIG} has no site {name!r} (its sites: {', '.join(s.name for s in sites)})")
+
+
+def site_plan(read, base, only_site=None, only_target=None):
+    """What each target of each site gets, as JSON-ready data."""
+    sites = load_sites(read)
+    if only_site:
+        sites = [find_site(read, only_site)]
+    plans = []
+    for site in sites:
+        targets = [site.target(only_target)] if only_target else list(site.targets)
+        directory = Path(base) / site.root
+        entry = {"name": site.name, "root": site.root, "build": site.build or None, "verify": list(site.verify),
+                 "targets": []}
+        for target in targets:
+            host = SITE_HOSTS[target["kind"]]
+            entry["targets"].append({
+                "name": target_name(target), "kind": host.kind, "url": host.url(site, target),
+                "files": host.files(site, target),
+                "ignored": [] if host.applies_headers else [k for k in ("cache", "headers") if getattr(site, k)],
+                **host.plan(site, target, directory)})
+        plans.append(entry)
+    return {"sites": plans}
+
+
+def build_site(site, base):
+    """Run the site's `build` (if any); returns its built directory."""
+    directory = Path(base) / site.root
+    if site.build:
+        run(site.build, cwd=base, env={"SITE": site.name, "OUT": str(directory.resolve())}, shell=True)
+    if not directory.is_dir():
+        raise RuntimeError(f"site {site.name}: {site.root} is not a directory"
+                           + ("" if site.build else " (build it first, or give the site a `build`, or pass --dir)"))
+    return directory
+
+
+def render_site(site, target, directory):
+    """Write the host's files into the built directory; returns their names.
+    A file of the same name that rab did not write is refused, not replaced."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise RuntimeError(f"site {site.name}: {directory} is not a directory")
+    host = SITE_HOSTS[target["kind"]]
+    files = host.files(site, target)
+    for name in RENDERED_FILES:
+        existing = directory / name
+        if existing.is_file() and not existing.read_text(encoding="utf-8", errors="replace").startswith(RENDERED):
+            if name in files:
+                raise RuntimeError(f"site {site.name}: {existing} is the site's own, not rab's; declare its rules "
+                                   f"in {CONFIG} (cache, headers) and stop writing it, or deploy it another way")
+        elif existing.is_file() and name not in files:
+            existing.unlink()  # rab's file for another host: this one would serve it as a page
+    for name, text in files.items():
+        (directory / name).write_text(text, encoding="utf-8")
+    return sorted(files)
+
+
+def site_fetch(url):
+    """(status, body) of a GET, with no cache in between."""
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+    try:
+        with urlopen(request, timeout=30) as response:
+            return response.status, response.read()
+    except HTTPError as error:
+        return error.code, b""
+    except URLError as error:
+        return 0, str(error.reason).encode()
+
+
+def verify_site(site, directory, base_url, fetch=site_fetch, tries=10, delay=6, sleep=time.sleep):
+    """Fetch each `verify` file back from `base_url` and compare its SHA-256
+    with the built file's, retrying while the host catches up. Returns the
+    lines to print; raises when a file still differs."""
+    directory = Path(directory)
+    want = {}
+    for file in site.verify:
+        local = directory / file
+        if not local.is_file():
+            raise RuntimeError(f"site {site.name}: verify names {file}, which the built directory "
+                               f"{directory} does not have")
+        want[file] = digest(local)
+    if not want:
+        return [f"site {site.name}: nothing to verify (no `verify:` files)"]
+    base = base_url.rstrip("/") + "/"
+    pending, problems, lines = dict(want), {}, []
+    for attempt in range(tries):
+        bust = f"rab-verify={int(time.time())}-{attempt}"
+        for file in list(pending):
+            url = base + quote(file) + "?" + bust
+            status, body = fetch(url)
+            served = hashlib.sha256(body).hexdigest() if status == 200 else None
+            if served == pending[file]:
+                lines.append(f"{base}{file}: sha256 {served} matches the build")
+                del pending[file]
+                problems.pop(file, None)
+            else:
+                problems[file] = (f"HTTP {status}" if status != 200 else f"served sha256 {served}") \
+                    + f", built {pending[file]}"
+        if not pending:
+            return lines
+        if attempt + 1 < tries:
+            sleep(delay)
+    raise RuntimeError(f"site {site.name}: {base} does not serve what was built, after {tries} tries:\n"
+                       + "\n".join(f"  {file}: {problem}" for file, problem in sorted(problems.items())))
+
+
+def deploy_site(site, target, base, directory=None, url=None, verify=True):
+    """Build (when no directory is given), render, deploy and verify one target.
+    Returns the URL the site is served at."""
+    host = SITE_HOSTS[target["kind"]]
+    directory = Path(directory) if directory else build_site(site, base)
+    if not directory.is_dir():
+        raise RuntimeError(f"site {site.name}: {directory} is not a directory")
+    for file in site.verify:  # before deploying: a typo fails here, not after the upload
+        if not (directory / file).is_file():
+            raise RuntimeError(f"site {site.name}: verify names {file}, which {directory} does not have")
+    render_site(site, target, directory)
+    served = host.deploy(site, target, directory)
+    if verify:
+        for line in verify_site(site, directory, url or served):
+            print(line, flush=True)
+    return url or served
+
+
+def site_command(args):
+    """`release.py site plan|build|render|deploy|verify`."""
+    read, base = files_on_disk(), root()
+    if args.site_command == "plan":
+        print(json.dumps(site_plan(read, base, args.site, args.target), indent=2))
+        return
+    site = find_site(read, args.site)
+    if args.site_command == "build":
+        directory = build_site(site, base)
+        print(directory)
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with open(output, "a", encoding="utf-8") as handle:
+                handle.write(f"dir={directory}\n")
+        return
+    target = site.target(args.target)
+    host = SITE_HOSTS[target["kind"]]
+    if args.site_command == "kind":
+        print(host.kind)
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with open(output, "a", encoding="utf-8") as handle:
+                handle.write(f"kind={host.kind}\n")
+        return
+    if args.site_command == "render":
+        written = render_site(site, target, args.dir)
+        report = {"site": site.name, "target": target_name(target), "kind": host.kind, "wrote": written}
+        if isinstance(host, Cloudflare):
+            config = Path(tempfile.mkdtemp(prefix="rab-wrangler-")) / "wrangler.json"
+            config.write_text(json.dumps(host.wrangler_config(site, target, args.dir), indent=2) + "\n",
+                              encoding="utf-8")
+            report["wrangler-config"] = str(config)
+        print(json.dumps(report, indent=2))
+    elif args.site_command == "deploy":
+        served = deploy_site(site, target, base, args.dir, args.url, verify=not args.no_verify)
+        print(f"site {site.name} ({target_name(target)}) is served at {served}")
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with open(output, "a", encoding="utf-8") as handle:
+                handle.write(f"url={served}\n")
+    elif args.site_command == "verify":
+        url = args.url or host.url(site, target)
+        if not url:
+            raise ValueError(f"site {site.name} ({target_name(target)}): pass --url; the address is known only "
+                             "once deployed")
+        for line in verify_site(site, Path(args.dir) if args.dir else base / site.root, url):
+            print(line)
+
+
+def site_parser(commands):
+    """The `site` subcommands, on main's parser."""
+    site_cmd = commands.add_parser("site", help="build, render, deploy and verify the static sites in rab.yml")
+    sub = site_cmd.add_subparsers(dest="site_command", required=True)
+    planner = sub.add_parser("plan", help="what each target gets (JSON), the host's files included")
+    planner.add_argument("--site")
+    planner.add_argument("--target")
+    builder = sub.add_parser("build", help="run the site's build; print its directory")
+    builder.add_argument("--site", required=True)
+    kind = sub.add_parser("kind", help="print a target's host kind (and write kind= to GITHUB_OUTPUT)")
+    kind.add_argument("--site", required=True)
+    kind.add_argument("--target", required=True)
+    renderer = sub.add_parser("render", help="write the host's files into the built directory")
+    renderer.add_argument("--site", required=True)
+    renderer.add_argument("--target", required=True)
+    renderer.add_argument("--dir", required=True, help="the built directory")
+    deployer = sub.add_parser("deploy", help="build (unless --dir), render, deploy, verify")
+    deployer.add_argument("--site", required=True)
+    deployer.add_argument("--target", required=True)
+    deployer.add_argument("--dir", help="an already built directory (default: build the site into its root)")
+    deployer.add_argument("--url", help="verify against this address instead of the one the host reports")
+    deployer.add_argument("--no-verify", action="store_true", help="deploy without fetching the files back")
+    verifier = sub.add_parser("verify", help="fetch the verify files back and compare their SHA-256")
+    verifier.add_argument("--site", required=True)
+    verifier.add_argument("--target", required=True)
+    verifier.add_argument("--dir", help="the built directory (default: the site's root)")
+    verifier.add_argument("--url", help="the site's address (default: the target's domain or url)")
+
+
+# ---------------------------------------------------------------------------
 # Installing: repositories use a copy of the kit, pinned and reviewable: a
 # repository's release changes only when it installs a newer kit.
 
@@ -2981,6 +3608,9 @@ def kit_files(kit=KIT):
         files[f"{VENDOR}/{action.parent.name}/action.yml"] = action
     for lock in sorted(kit.glob("*/requirements.txt")):  # what an action installs, hashes pinned
         files[f"{VENDOR}/{lock.parent.name}/requirements.txt"] = lock
+    for name in ("package.json", "package-lock.json"):  # npm tools an action installs, integrity locked
+        for lock in sorted(kit.glob(f"*/{name}")):
+            files[f"{VENDOR}/{lock.parent.name}/{name}"] = lock
     # The release-mode step that `estate` checks packages embed, and `estate step` writes.
     files[f"{VENDOR}/estate/release_mode_step.sh"] = kit / "estate" / "release_mode_step.sh"
     return files
@@ -4978,27 +5608,22 @@ def deploy_index_site(name, base):
     deployed here: Pages deploys only from a workflow, with an OIDC token
     (the deploy-site action), so its own Pages workflow publishes the signed
     commit once it lands on the branch. Returns a line per target."""
-    sites = globals()
-    if "deploy_site" not in sites:
-        raise RuntimeError(f"deploy names site {name}, but this rab has no sites: support (release.py site); "
-                           "install a rab that has it")
     base = Path(base)
-    site = sites["find_site"](files_on_disk(base), name)
+    site = find_site(files_on_disk(base), name)
     lines = []
     for target in site.targets:
-        label = f"site {site.name} ({sites['target_name'](target)})"
+        label = f"site {site.name} ({target_name(target)})"
         if target["kind"] == "github-pages":
             lines.append(f"{label}: GitHub Pages deploys from its own workflow (the deploy-site action) when the "
                          "signed index reaches the branch; not deployed here")
             continue
-        served = sites["deploy_site"](site, target, base)
+        served = deploy_site(site, target, base)
         lines.append(f"{label}: deployed, served at {served}")
     return lines
 
 
 # The site deploy an index's `deploy:` calls: a function (site name,
-# repository root) -> lines to print. deploy_index_site uses the `sites:`
-# support's deploy_site; tests replace it.
+# repository root) -> lines to print; tests replace it.
 SITE_DEPLOY = deploy_index_site
 
 
@@ -5418,18 +6043,23 @@ def main(argv=None):
     recorder.add_argument("--schema", action="store_true", help="print the record's JSON Schema and stop")
     estate_parser(commands)
     index_parser(commands)
+    site_parser(commands)
     args = parser.parse_args(argv)
     if args.command == "estate":
         return estate(args)
     if args.command == "index":
         return index_main(args)
     try:
-        if args.command == "check":
+        if args.command == "site":
+            site_command(args)
+        elif args.command == "check":
             if errors := check(files_on_disk()):
                 print("\n".join(errors), file=sys.stderr)
                 return 1
-            if without_packages(config_data(files_on_disk())):
-                print(f"{CONFIG} is valid (no packages; its indexes and sites only).")
+            sites = load_sites(files_on_disk())
+            named = f"; sites: {', '.join(s.name for s in sites)}" if sites else ""
+            if not parse_config(read_config(files_on_disk())[1]).get("packages"):
+                print(f"{CONFIG} matches the repository (no packages{named}).")
                 return 0
             release = load(files_on_disk())
             if any(p.registry == "crates.io" for p in release.packages) or (root() / "Cargo.toml").is_file():
@@ -5441,7 +6071,7 @@ def main(argv=None):
                 if errors:
                     print("\n".join(errors), file=sys.stderr)
                     return 1
-            print(f"{CONFIG} matches the repository (release {release.name}).")
+            print(f"{CONFIG} matches the repository (release {release.name}{named}).")
         elif args.command == "sync":
             print("\n".join(sync()) or "Nothing to change.")
         elif args.command == "pin":

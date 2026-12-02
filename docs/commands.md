@@ -292,6 +292,22 @@ keeps the expiry issue for the live index; `cancel-stale` cancels the signing
 workflow's older runs that wait for approval; `deploy` deploys the sites it
 names. See [Signed indexes](indexes.md#commands).
 
+### `site`
+
+```sh
+release.py site plan [--site S] [--target T]
+release.py site build --site S
+release.py site render --site S --target T --dir DIR
+release.py site deploy --site S --target T [--dir DIR] [--url URL] [--no-verify]
+release.py site verify --site S --target T [--dir DIR] [--url URL]
+```
+
+Deploys the static sites in `rab.yml`'s `sites:`: `plan` prints what each
+target gets (JSON, the rendered host files included), `render` writes the
+host's files into a built directory, `deploy` builds, renders, deploys and
+verifies, and `verify` fetches files back and compares their SHA-256. The
+`deploy-site` action runs them in CI. See [Sites](sites.md).
+
 ## CI commands
 
 These take the gate's *selection*: a JSON list with one object per selected

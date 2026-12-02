@@ -65,9 +65,40 @@ environment; first `index cancel-stale` cancels older runs stuck waiting for
 approval (or says the token cannot), and on the schedule `index alert` keeps
 one issue open while the live index is within `warn_before` of expiring or
 does not verify, closing it once a fresh one is live. A `rab.yml` may now
-declare only indexes (or sites). `deploy:` names sites to deploy after
-signing, through a hook the coming `sites:` support fills in. See
+declare only indexes (or sites). `deploy:` names sites from `sites:`; `index
+deploy` deploys each Cloudflare target with `site`'s `deploy_site` (built,
+rendered, deployed, verified) and leaves a GitHub Pages target to its own
+Pages workflow. See
 [Signed indexes](indexes.md), with the threat model.
+
+### v2.4.0
+
+**`sites:` deploys static sites to several hosts from one descriptor.** A
+`rab.yml` can now declare static sites (`name`, `root`, an optional `build`,
+a host-neutral `cache` and `headers` policy, `verify` files, and `targets`),
+and may have `sites:` without `packages:`. `check` validates them: unique
+names, known target kinds and their fields, path patterns, cache values,
+overlapping rules that would set one header twice, and no credentials in the
+file. `release.py site plan|build|render|deploy|verify` renders each host's
+files, deploys and fetches the `verify` files back, comparing their SHA-256
+with the build. Two hosts: **Cloudflare** (an assets-only Worker deployed with
+wrangler 4.169.1, on a Custom Domain or its workers.dev URL,
+`cache` and `headers` written to `_headers`; the action installs wrangler from
+`deploy-site/package-lock.json`, every dependency integrity-locked, with
+`npm ci --ignore-scripts`; `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` from the environment only) and **GitHub Pages**
+(`actions/upload-pages-artifact` and `actions/deploy-pages`; Pages ignores
+`cache` and `headers`). The new `deploy-site` action is installed with the
+others, and `templates/sites.yml` shows a deploy job per host, each in its own
+environment with the least permissions it needs. Each host is one class in
+`SITE_HOSTS`, so another (Fastly, S3, Bunny) adds without changing the
+descriptor. Existing `rab.yml` files and workflows are unchanged. See
+[Sites](sites.md).
+
+rab's own documentation is now deployed this way: rab's `rab.yml` declares the
+`docs` site (no packages), and `docs.yml` builds it with `site build` and
+deploys it with `deploy-site`, which checks that Pages serves the built
+`index.html` and `sites/index.html`.
 
 ### v2.3.0
 

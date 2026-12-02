@@ -45,6 +45,11 @@ key chain, scheduled re-signing and expiry alerts? See
 [Signed indexes](https://buchochelliq-labs.github.io/release-asset-bundle/indexes/)
 (`indexes:` in `rab.yml`, `release.py index`).
 
+Deploying static sites (a marketplace index, documentation) to Cloudflare
+or GitHub Pages from the same file? See
+[Sites](https://buchochelliq-labs.github.io/release-asset-bundle/sites/)
+(`sites:`, `release.py site`, the `deploy-site` action).
+
 Releasing packages that live in several repositories from one place, in
 order, from pinned CI artifacts? See
 [Estate releases](https://buchochelliq-labs.github.io/release-asset-bundle/estate/)

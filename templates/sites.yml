@@ -1,0 +1,99 @@
+# Deploys the static sites declared in rab.yml's `sites:` (rab, the Release
+# Asset Bundle). Not installed by `release.py install`: copy it to
+# .github/workflows/sites.yml, keep one deploy job per target you use, and set
+# the site's name. It is then the repository's own file.
+#
+# Each deploy job runs in a protected environment named for its host, with the
+# least it needs: GitHub Pages `pages: write` and `id-token: write`; Cloudflare
+# only `contents: read`, plus the environment's secrets CLOUDFLARE_API_TOKEN
+# and CLOUDFLARE_ACCOUNT_ID. See docs/sites.md.
+#
+# Third-party actions are pinned to commits (the version is in the comment).
+name: sites
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One deploy per site at a time; a newer push waits rather than racing it.
+  group: sites
+  cancel-in-progress: false
+
+jobs:
+  # Builds the site once, so every target deploys the same bytes. Install
+  # what the site's `build` needs here (Python, Node, a docs generator).
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - id: build
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 .github/rab/scripts/release.py check
+          python3 .github/rab/scripts/release.py site build --site marketplace
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-marketplace
+          path: ${{ steps.build.outputs.dir }}
+          include-hidden-files: true
+          if-no-files-found: error
+
+  deploy-cloudflare:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment:
+      name: cloudflare
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-marketplace
+          path: _built
+      - id: deploy
+        uses: ./.github/rab/deploy-site
+        with:
+          site: marketplace
+          target: cloudflare
+          dir: _built
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          cloudflare-account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  deploy-pages:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-marketplace
+          path: _built
+      - id: deploy
+        uses: ./.github/rab/deploy-site
+        with:
+          site: marketplace
+          target: github-pages
+          dir: _built

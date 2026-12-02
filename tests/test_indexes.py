@@ -798,12 +798,6 @@ class Commands(unittest.TestCase):
         self.assertEqual((lines, calls), (["www", "docs"], [("www", self.repo.path), ("docs", self.repo.path)]))
         self.assertIs(r.SITE_DEPLOY, r.deploy_index_site)
 
-    def test_without_sites_support_deploy_says_so(self):
-        index = r.Index(**{**self.repo.index.__dict__, "deploy": ("www",)})
-        with mock.patch.dict(r.__dict__), self.assertRaisesRegex(RuntimeError, "no sites: support"):
-            r.__dict__.pop("deploy_site", None)
-            r.index_deploy(index, self.repo.path)
-
     def test_each_target_through_deploy_site_and_pages_left_to_its_workflow(self):
         site = mock.Mock(targets=({"kind": "cloudflare", "project": "mp"}, {"kind": "github-pages"}))
         site.name = "www"

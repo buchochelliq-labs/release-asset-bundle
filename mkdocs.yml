@@ -58,6 +58,7 @@ nav:
   - The release record: release-record.md
   - Estate releases: estate.md
   - Signed indexes: indexes.md
+  - Sites: sites.md
   - Registries:
       - registries/index.md
       - GitHub Releases: registries/github.md

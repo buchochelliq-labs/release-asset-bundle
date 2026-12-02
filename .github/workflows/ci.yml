@@ -37,6 +37,7 @@ jobs:
           printf 'indexes:\n  - {name: marketplace, file: index.json, keys: keys/}\n' > "$consumer/rab.yml"
           python3 scripts/release.py install --into "$consumer"
           test -f "$consumer/.github/workflows/sign-index.yml"
+          cp templates/sites.yml "$consumer/.github/workflows/sites.yml"   # not installed; linted as a consumer's copy
           (cd "$consumer" && python3 .github/rab/scripts/release.py vendored && actionlint)
           actionlint .github/workflows/*.yml
           python3 tests/extract_scripts.py lint-scripts
