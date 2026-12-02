@@ -53,7 +53,8 @@ names, known target kinds and their fields, path patterns, cache values,
 overlapping rules that would set one header twice, and no credentials in the
 file. `release.py site plan|build|render|deploy|verify` renders each host's
 files, deploys and fetches the `verify` files back, comparing their SHA-256
-with the build. Two hosts: **Cloudflare** (an assets-only Worker deployed with
+with the build; a build missing a `verify` file is refused by `render`, before
+any host uploads it. Two hosts: **Cloudflare** (an assets-only Worker deployed with
 wrangler 4.169.1, on a Custom Domain or its workers.dev URL,
 `cache` and `headers` written to `_headers`; the action installs wrangler from
 `deploy-site/package-lock.json`, every dependency integrity-locked, with

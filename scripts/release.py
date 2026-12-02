@@ -3388,10 +3388,16 @@ def build_site(site, base):
 
 def render_site(site, target, directory):
     """Write the host's files into the built directory; returns their names.
-    A file of the same name that rab did not write is refused, not replaced."""
+    A file of the same name that rab did not write is refused, not replaced.
+    Every host renders before it uploads (`deploy`, and the action's GitHub
+    Pages steps), so a build missing a `verify` file is refused here, before
+    anything is deployed, not after the live site was replaced."""
     directory = Path(directory)
     if not directory.is_dir():
         raise RuntimeError(f"site {site.name}: {directory} is not a directory")
+    for file in site.verify:
+        if not (directory / file).is_file():
+            raise RuntimeError(f"site {site.name}: verify names {file}, which {directory} does not have")
     host = SITE_HOSTS[target["kind"]]
     files = host.files(site, target)
     for name in RENDERED_FILES:
@@ -3461,12 +3467,7 @@ def deploy_site(site, target, base, directory=None, url=None, verify=True):
     Returns the URL the site is served at."""
     host = SITE_HOSTS[target["kind"]]
     directory = Path(directory) if directory else build_site(site, base)
-    if not directory.is_dir():
-        raise RuntimeError(f"site {site.name}: {directory} is not a directory")
-    for file in site.verify:  # before deploying: a typo fails here, not after the upload
-        if not (directory / file).is_file():
-            raise RuntimeError(f"site {site.name}: verify names {file}, which {directory} does not have")
-    render_site(site, target, directory)
+    render_site(site, target, directory)  # checks the directory and its verify files first
     served = host.deploy(site, target, directory)
     if verify:
         for line in verify_site(site, directory, url or served):
