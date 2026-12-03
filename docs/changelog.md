@@ -46,6 +46,21 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
+### v2.4.4
+
+**Fixed: `verify` failed on sites behind Cloudflare Web Analytics.** A fetch
+sent no `Accept` header, which Cloudflare treats as a browser's: Web Analytics
+then adds its beacon `<script>` to an HTML page, so the `index.html` served
+differed from the one built on every try. `verify` now asks for `*/*` and gets
+the page as deployed.
+
+**Corrected: v2.4.2's and v2.4.3's explanations.** This was the cause of
+rs-rich-cli's failing docs `verify`, on both its GitHub Pages and its
+Cloudflare target, not caching, how long Pages takes to switch, or what
+GitHub's runners are served: v2.4.3's details showed the served page was the
+built one with the beacon after it. Any client that sends no `Accept` got the
+same page.
+
 ### v2.4.3
 
 **Added: `verify` says what was served when it differs.** Each file that
