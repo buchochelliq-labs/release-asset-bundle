@@ -241,7 +241,10 @@ settings, not here.
 After a deploy, each `verify` file is fetched from the site's address
 (`https://<domain>/<file>`, the workers.dev URL, or the Pages URL) with a
 cache-busting query (`?rab-verify=...`) and `Cache-Control: no-cache`, and its
-SHA-256 compared with the built file's. A host takes a while to serve a new
+SHA-256 compared with the built file's. When a file still differs, the failure shows what was served: its first
+bytes, the address the request ended at after redirects, and the headers that
+say who served it and from which cache (`server`, `via`, `age`, `x-cache`,
+`cf-cache-status`, …). A host takes a while to serve a new
 deploy everywhere, so verification tries again until the target's window has
 passed, saying before each wait which files are not yet as built:
 
