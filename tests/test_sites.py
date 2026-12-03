@@ -463,8 +463,11 @@ class Verify(unittest.TestCase):
         import http.server
         import threading
 
+        accepted = []
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                accepted.append(self.headers.get("Accept"))
                 if self.path.startswith("/old"):
                     self.send_response(301)
                     self.send_header("Location", "/new?x=1")
@@ -489,6 +492,8 @@ class Verify(unittest.TestCase):
         self.assertEqual((status, body), (200, b"served"))
         self.assertEqual(details["url"], base + "/new?x=1")
         self.assertEqual((details["age"], details["x-cache"], details["content-type"]), ("42", "HIT", "text/html"))
+        self.assertEqual(accepted, ["*/*", "*/*"],
+                         "an explicit Accept: Cloudflare Web Analytics injects its beacon into a request without one")
 
     def test_the_waits_back_off_and_add_up_to_the_timeout(self):
         self.assertEqual(release.verify_waits(60, 6, 6), [6] * 10)
