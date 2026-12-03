@@ -46,6 +46,23 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
+### v2.4.3
+
+**Added: `verify` says what was served when it differs.** Each file that
+still differs is listed with its first bytes, the address the request ended
+at after redirects, and the response's serving and caching headers (`server`,
+`via`, `age`, `cache-control`, `x-cache`, `x-served-by`, `cf-cache-status`,
+`cf-ray`, `x-github-request-id`, `last-modified`, `content-type`,
+`location`).
+
+**Corrected: v2.4.2's explanation.** The longer GitHub Pages window did not fix
+rs-rich-cli's failing docs `verify`: its runner was served the same old
+`index.html` for all 900 seconds while every other client got the new one, so
+the cause is what the runner is served, not how long Pages takes to switch.
+The cache-busting query does not help on Pages either: its CDN answered
+differently-queried requests with one cached response. This version's
+details are there to find out what the runner gets.
+
 ### v2.4.2
 
 **Fixed: GitHub Pages deploys failed `verify` while Pages was still switching.**

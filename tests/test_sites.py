@@ -444,6 +444,52 @@ class Verify(unittest.TestCase):
         self.assertIn("index.json.minisig: HTTP 404", message)
         self.assertEqual(len(self.slept), 2)
 
+    def test_a_mismatch_shows_what_was_served_and_by_whom(self):
+        # rs-rich-cli's docs: the runner was served an index.html nobody else
+        # got, for the whole window. The failure now says what it was.
+        def fetch(url):
+            body = b"<!doctype html><title>Just a moment...</title>" if "index.json?" in url else b"sig\n"
+            return 200, body, {"url": "http://m.example.com/index.json", "server": "cloudflare",
+                               "cf-cache-status": "HIT", "age": "3600"}
+        with self.assertRaises(RuntimeError) as caught:
+            self.verify(fetch)
+        message = str(caught.exception)
+        self.assertIn("first bytes '<!doctype html><title>Just a moment...</title>'", message)
+        self.assertIn("url: http://m.example.com/index.json; server: cloudflare; cf-cache-status: HIT; age: 3600",
+                      message)
+        self.assertNotIn("index.json.minisig", message, "a file that matched is not listed")
+
+    def test_site_fetch_reports_the_final_address_and_serving_headers(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/old"):
+                    self.send_response(301)
+                    self.send_header("Location", "/new?x=1")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Age", "42")
+                self.send_header("X-Cache", "HIT")
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"served")
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+            status, body, details = release.site_fetch(base + "/old")
+        self.assertEqual((status, body), (200, b"served"))
+        self.assertEqual(details["url"], base + "/new?x=1")
+        self.assertEqual((details["age"], details["x-cache"], details["content-type"]), ("42", "HIT", "text/html"))
+
     def test_the_waits_back_off_and_add_up_to_the_timeout(self):
         self.assertEqual(release.verify_waits(60, 6, 6), [6] * 10)
         self.assertEqual(release.verify_waits(300, 5, 30), [5, 10, 20] + [30] * 8 + [25])
