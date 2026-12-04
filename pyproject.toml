@@ -1,0 +1,8 @@
+# rab's version, as rab.yml's `rab` package reads it: rab releases itself
+# with rab (docs/releasing-rab.md), and a package's version lives in a
+# manifest. It always equals VERSION in scripts/release.py (a test checks
+# it). rab is not a Python package and is not published to PyPI.
+[project]
+name = "rab"
+version = "2.4.4"
+requires-python = ">=3.11"

@@ -3849,8 +3849,10 @@ def install(target=None, kit=KIT):
     target = Path(target) if target else root()
     if target.resolve() == kit.resolve():
         raise RuntimeError("run install from the repository to install into, not from the kit itself")
-    version = subprocess.run(["git", "describe", "--tags", "--always", "--dirty"], cwd=kit, text=True,
-                             capture_output=True).stdout.strip() or f"v{VERSION}"
+    # rab's versions are its vX.Y.Z tags; its release-X.Y.Z tag (on the same
+    # commit, since rab releases itself) names the same version otherwise.
+    version = subprocess.run(["git", "describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty"], cwd=kit,
+                             text=True, capture_output=True).stdout.strip() or f"v{VERSION}"
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=kit, text=True, capture_output=True).stdout.strip()
     migrated = migrate(target)
     vendor = target / VENDOR

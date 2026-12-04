@@ -246,7 +246,7 @@ install into the kit itself. It replaces `.github/rab/`, writes
 `.github/workflows/rab-build.yml`, writes a starter
 `.github/workflows/release.yml` only if there is none (and, when `rab.yml`
 declares `indexes:`, a starter `.github/workflows/sign-index.yml` if there is
-none), and prints every path written. The version recorded is `git describe --tags --always --dirty` of
+none), and prints every path written. The version recorded is `git describe --tags --match 'v[0-9]*' --always --dirty` of
 the checkout. See [Getting started](getting-started.md#1-install-the-copy).
 
 It also keeps Dependabot off the copy: it adds `exclude-paths` for

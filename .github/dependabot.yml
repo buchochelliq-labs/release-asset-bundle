@@ -8,6 +8,9 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
+    exclude-paths:  # rab's installed copy changes only by reinstalling (release.py install)
+      - ".github/rab/**"
+      - ".github/workflows/rab-build.yml"
     directories:
       - "/"
       - "/gate"
@@ -34,6 +37,8 @@ updates:
   # one of them (tests/test_dependabot.py fails), compile requirements.txt again
   # with the command in its header (see docs/getting-started.md, "Updating rab").
   - package-ecosystem: pip
+    exclude-paths:  # rab's installed copy changes only by reinstalling (release.py install)
+      - ".github/rab/**"
     directory: "/publish-pypi"
     schedule:
       interval: weekly
@@ -43,6 +48,8 @@ updates:
   # The wrangler deploy-site installs (package-lock.json). A bump also moves
   # WRANGLER_VERSION in scripts/release.py: a test fails until it matches.
   - package-ecosystem: npm
+    exclude-paths:  # rab's installed copy changes only by reinstalling (release.py install)
+      - ".github/rab/**"
     directory: "/deploy-site"
     schedule:
       interval: weekly
