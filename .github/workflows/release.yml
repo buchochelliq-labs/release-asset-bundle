@@ -175,6 +175,9 @@ jobs:
       # dist/release--<package>--*/, so give a lone one its directory back.
       - if: needs.build.result != 'skipped'
         name: A lone artifact keeps its own directory
+        # The record reports failed runs too: a build that failed partway
+        # can leave one artifact of several packages; record without it.
+        continue-on-error: true
         shell: bash
         # A lone artifact is the one selected package that builds (crates.io
         # and npm publish from source; every other package builds at least

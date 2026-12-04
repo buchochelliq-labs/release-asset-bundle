@@ -154,6 +154,9 @@ class LoneArtifact(unittest.TestCase):
                 self.assertEqual(after.get("name"), self.STEP, f"{path.name}: {name}")
                 self.assertEqual(after.get("if"), step.get("if", "always()"), f"{path.name}: {name}")
                 self.assertIn("gate", job.get("needs", []), f"{path.name}: {name} reads the gate's selection")
+                # `record` runs after failures too; an unowned lone artifact
+                # must not stop it writing the record.
+                self.assertEqual(after.get("continue-on-error", False), name == "record", f"{path.name}: {name}")
         self.assertGreater(seen, 0, path.name)
 
     def test_rab_s_release_workflow(self):
