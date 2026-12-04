@@ -104,6 +104,30 @@ jobs:
         with:
           pattern: release--*
           path: dist
+      # download-artifact puts a lone matching artifact straight into dist/,
+      # not dist/<name>/ as it does for several; the publish actions read
+      # dist/release--<package>--*/, so give a lone one its directory back.
+      - if: needs.gate.outputs.verify-only != 'true'
+        name: A lone artifact keeps its own directory
+        shell: bash
+        # A lone artifact is the one selected package that builds (crates.io
+        # and npm publish from source; every other package builds at least
+        # one), and the publish actions match dist/release--<slug>--*/.
+        env:
+          SELECTION: ${{ needs.gate.outputs.selection }}
+        run: |
+          shopt -s nullglob
+          dirs=(dist/release--*/)
+          files=(dist/*)
+          if [ ${#dirs[@]} -eq 0 ] && [ ${#files[@]} -gt 0 ]; then
+            mapfile -t slugs < <(jq -r '.[] | select(.registry != "crates.io" and .registry != "npm") | .slug' <<<"$SELECTION")
+            if [ ${#slugs[@]} -ne 1 ]; then
+              echo "::error::dist/ holds files but no release--*/ directory, and ${#slugs[@]} selected packages build artifacts"
+              exit 1
+            fi
+            mkdir "dist/release--${slugs[0]}--lone"
+            mv "${files[@]}" "dist/release--${slugs[0]}--lone/"
+          fi
       - uses: ./.github/rab/publish-github
         with:
           selection: ${{ needs.gate.outputs.selection }}
@@ -146,6 +170,30 @@ jobs:
         with:
           pattern: release--*
           path: dist
+      # download-artifact puts a lone matching artifact straight into dist/,
+      # not dist/<name>/ as it does for several; the publish actions read
+      # dist/release--<package>--*/, so give a lone one its directory back.
+      - if: needs.build.result != 'skipped'
+        name: A lone artifact keeps its own directory
+        shell: bash
+        # A lone artifact is the one selected package that builds (crates.io
+        # and npm publish from source; every other package builds at least
+        # one), and the publish actions match dist/release--<slug>--*/.
+        env:
+          SELECTION: ${{ needs.gate.outputs.selection }}
+        run: |
+          shopt -s nullglob
+          dirs=(dist/release--*/)
+          files=(dist/*)
+          if [ ${#dirs[@]} -eq 0 ] && [ ${#files[@]} -gt 0 ]; then
+            mapfile -t slugs < <(jq -r '.[] | select(.registry != "crates.io" and .registry != "npm") | .slug' <<<"$SELECTION")
+            if [ ${#slugs[@]} -ne 1 ]; then
+              echo "::error::dist/ holds files but no release--*/ directory, and ${#slugs[@]} selected packages build artifacts"
+              exit 1
+            fi
+            mkdir "dist/release--${slugs[0]}--lone"
+            mv "${files[@]}" "dist/release--${slugs[0]}--lone/"
+          fi
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
