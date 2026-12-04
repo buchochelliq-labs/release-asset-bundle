@@ -39,12 +39,27 @@ it, and one from a checkout with local edits ends in `-dirty`. `files` maps
 every installed file to its SHA-256; `release.py vendored` compares against
 it, and prints the version (`rab v2.0.0: the installed copy is unmodified.`).
 
+Each release is published by rab itself, with the previous release
+installed in rab's own repository: see [Releasing rab](releasing-rab.md).
+
 To move a repository to a new version: pull the kit, check out the tag you
 want, run `install`, and open a PR. `release.py status` says when a newer
 release is out ([Updating rab](getting-started.md#updating-rab)). From release-kit 1.x, see
 [Migrating from release-kit 1.x](migrating-to-rab.md).
 
 ## Changelog
+
+### Unreleased
+
+**Added: rab releases itself with rab.** rab's repository declares a `rab`
+package in `rab.yml` (GitHub Releases, record tag `vX.Y.Z`, release tag
+`release-X.Y.Z`, the version in a new `pyproject.toml` that a test keeps equal
+to `VERSION`), has the previous release installed in `.github/rab/`, and a
+`release.yml` from the template that publishes each release's GitHub release
+with its changelog section as notes, a source tarball (`rab-X.Y.Z.tar.gz`),
+`SHA256SUMS` and build provenance. `ci.yml` can be called on a commit
+(`workflow_call` with `ref`) and checks the installed copy. Nothing changes
+for repositories that use rab. See [Releasing rab](releasing-rab.md).
 
 ### v2.4.4
 

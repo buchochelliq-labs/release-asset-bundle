@@ -73,3 +73,4 @@ nav:
   - Migrating from rs-rich-cli: migrating-from-rs-rich-cli.md
   - BAB, the mascot: mascot.md
   - Versions and changelog: changelog.md
+  - Releasing rab: releasing-rab.md

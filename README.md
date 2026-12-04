@@ -86,3 +86,7 @@ pip install pyyaml
 python3 -m unittest discover -s tests
 pip install zensical && zensical build --strict   # the docs site
 ```
+
+rab releases itself with rab, using the previous release installed in
+`.github/rab/`: see [Releasing rab](https://buchochelliq-labs.github.io/release-asset-bundle/releasing-rab/)
+([`docs/releasing-rab.md`](docs/releasing-rab.md)) for the procedure.
