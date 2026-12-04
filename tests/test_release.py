@@ -1578,6 +1578,23 @@ class Install(unittest.TestCase):
         self.assertEqual(release.vendored(self.repo), [])
         self.assertIn("this repository's own changes", own.read_text())
 
+    def test_the_version_is_the_v_tag_not_the_release_tag_beside_it(self):
+        # rab releases itself: vX.Y.Z (its record tag) and release-X.Y.Z are
+        # on one commit, and the installed copy is vX.Y.Z either way.
+        kit = Path(self.dir.name) / "kit"
+        try:
+            sh(Path(self.dir.name), "git", "clone", "-q", "--no-tags", str(KIT), str(kit))
+        except subprocess.CalledProcessError:
+            self.skipTest("the kit is not a git checkout")
+        # The release tag is the newer, which `git describe` alone would prefer.
+        for name, date in (("v9.9.9", "2030-01-01T00:00:00Z"), ("release-9.9.9", "2030-01-01T00:01:00Z")):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "tag", "-a", name,
+                            "-m", name], cwd=kit, check=True, capture_output=True,
+                           env={**os.environ, "GIT_COMMITTER_DATE": date})
+        release.install(self.repo, kit=kit)
+        manifest = json.loads((self.repo / ".github/rab/manifest.json").read_text())
+        self.assertEqual(manifest["version"], "v9.9.9")
+
     def test_install_needs_a_release_kit_checkout(self):
         release.install(self.repo)
         with self.assertRaisesRegex(RuntimeError, "checkout of the kit"):

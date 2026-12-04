@@ -33,7 +33,7 @@ installed copy records where it came from in `.github/rab/manifest.json`:
 }
 ```
 
-`version` is `git describe --tags --always --dirty` of the checkout it was
+`version` is `git describe --tags --match 'v[0-9]*' --always --dirty` of the checkout it was
 installed from: `v2.0.0` from a tag, `v2.0.0-1-g874e21c` from a commit after
 it, and one from a checkout with local edits ends in `-dirty`. `files` maps
 every installed file to its SHA-256; `release.py vendored` compares against
@@ -60,6 +60,12 @@ with its changelog section as notes, a source tarball (`rab-X.Y.Z.tar.gz`),
 `SHA256SUMS` and build provenance. `ci.yml` can be called on a commit
 (`workflow_call` with `ref`) and checks the installed copy. Nothing changes
 for repositories that use rab. See [Releasing rab](releasing-rab.md).
+
+**Fixed: `install` records the `vX.Y.Z` tag, not the release tag beside
+it.** The installed copy's version is `git describe` of the kit's checkout,
+which named whichever tag on the commit was newest; now that each rab release
+also has a `release-X.Y.Z` tag on its commit, only `v*` tags are considered,
+so `manifest.json` and `release.py status` keep saying `vX.Y.Z`.
 
 ### v2.4.4
 
