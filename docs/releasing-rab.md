@@ -127,7 +127,7 @@ no uploaded assets. rab does not take them over. While `VERSION` is still
 again.
 
 ```text
-Error: these tags already exist for something else:
+error: these tags already exist for something else:
   v2.4.4 at 735319e8ddab: not rab 2.4.4 (github)'s record
 Give the package a tag format of its own in rab.yml (for example `tag: "python-v{version}"` for a PyPI package named like a crate), or bump its version.
 ```
