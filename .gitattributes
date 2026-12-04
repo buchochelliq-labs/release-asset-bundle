@@ -1,0 +1,4 @@
+# The release's source tarball (rab.yml's `rab` artifact, `git archive`) is
+# the kit: rab's own CI, release workflow and installed copy of the previous
+# release (.github/) stay out of it.
+/.github export-ignore

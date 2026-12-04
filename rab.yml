@@ -1,5 +1,63 @@
-# rab's own rab.yml: rab publishes no packages (it is installed from a
-# checkout), but its documentation site is deployed through `sites:`, by
+# rab's own rab.yml. rab releases itself with rab, as any repository does,
+# but with the PREVIOUS release: .github/rab/ is an installed copy of the
+# last release (its manifest.json says which), and it runs this release; the
+# working tree's scripts/ and actions are the next version. See
+# docs/releasing-rab.md.
+#
+# The GitHub release is on the package's record tag, vX.Y.Z, as every rab
+# release has been (`release.py status` in each repository reads the latest
+# one); `release-X.Y.Z`, the release tag, only starts
+# .github/workflows/release.yml.
+release:
+  name_from: rab
+  tag: "release-{release}"
+  branch: main
+
+packages:
+  - name: rab
+    registry: github
+    manifest: pyproject.toml          # its version equals VERSION in scripts/release.py (a test checks it)
+    version: "2.4.4"
+    tag: "v{version}"
+    # What the source tarball ships: every tracked file outside .github/
+    # (.gitattributes keeps .github/ out of it). A test checks that every
+    # such file matches one of these.
+    paths:
+      - ".gitattributes"
+      - ".gitignore"
+      - "README.md"
+      - "mkdocs.yml"
+      - "pyproject.toml"
+      - "rab.yml"
+      - "build/**"
+      - "deploy-site/**"
+      - "docs/**"
+      - "estate/**"
+      - "gate/**"
+      - "plan/**"
+      - "publish-*/**"
+      - "scripts/**"
+      - "sign-index/**"
+      - "templates/**"
+      - "tests/**"
+      - "workflows/**"
+    notes: python3 scripts/changelog_section.py "$VERSION"
+    checksums: SHA256SUMS
+    attest: true
+    artifacts:
+      # The kit at the tagged commit, as `install` reads it from a checkout.
+      - kind: command
+        run: git archive --format=tar.gz --prefix="rab-$VERSION/" -o "$OUT/rab-$VERSION.tar.gz" HEAD
+        outputs: "dist/rab-*.tar.gz"
+        test: |
+          set -euo pipefail
+          tar -xzf "$FILES" -C "$RUNNER_TEMP"
+          kit="$RUNNER_TEMP/rab-$VERSION"
+          python3 "$kit/scripts/release.py" --version | grep -Fx "rab $VERSION"
+          test -f "$kit/workflows/rab-build.yml" && test -f "$kit/templates/release.yml"
+          test ! -e "$kit/.github"
+
+# The documentation site, deployed through `sites:` by
 # .github/workflows/docs.yml with the deploy-site action. See docs/sites.md.
 sites:
   - name: docs
