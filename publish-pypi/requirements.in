@@ -3,5 +3,5 @@
 # here (by Dependabot or for advisories). requirements.txt is compiled from
 # this file, with every hash; see its header to regenerate it.
 twine==7.0.0
-pypi-attestations==0.0.31
+pypi-attestations==0.0.32
 sigstore==4.6.0
