@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  # rab's release run (release.yml) runs CI once more on the tagged commit.
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to test (the release gate's sha); empty tests the event's own commit
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -14,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -24,6 +32,13 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@example.invalid
           python3 -m unittest discover -s tests -v
+      # rab releases itself with the installed copy of its previous release
+      # (.github/rab/, docs/releasing-rab.md): it must be unmodified, and it
+      # must accept rab.yml as the release run's gate will.
+      - name: The installed copy (the previous release) and rab.yml
+        run: |
+          python3 .github/rab/scripts/release.py vendored
+          python3 .github/rab/scripts/release.py check
       # The template and build workflow use the kit by local path, as an
       # installed copy does: install into a scratch repository and lint there.
       - name: Install into a scratch repository and lint it
