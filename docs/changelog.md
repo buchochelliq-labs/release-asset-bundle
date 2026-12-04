@@ -49,7 +49,7 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
-### Unreleased
+### v2.4.5
 
 **Added: rab releases itself with rab.** rab's repository declares a `rab`
 package in `rab.yml` (GitHub Releases, record tag `vX.Y.Z`, release tag
