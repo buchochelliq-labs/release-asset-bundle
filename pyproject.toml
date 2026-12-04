@@ -4,5 +4,5 @@
 # it). rab is not a Python package and is not published to PyPI.
 [project]
 name = "rab"
-version = "2.4.4"
+version = "2.4.5"
 requires-python = ">=3.11"
