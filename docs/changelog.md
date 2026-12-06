@@ -49,7 +49,7 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
-### Unreleased
+### v2.4.5
 
 **Added: rab releases itself with rab.** rab's repository declares a `rab`
 package in `rab.yml` (GitHub Releases, record tag `vX.Y.Z`, release tag
@@ -66,6 +66,18 @@ it.** The installed copy's version is `git describe` of the kit's checkout,
 which named whichever tag on the commit was newest; now that each rab release
 also has a `release-X.Y.Z` tag on its commit, only `v*` tags are considered,
 so `manifest.json` and `release.py status` keep saying `vX.Y.Z`.
+
+**Fixed: a release with one build artifact failed to publish.**
+`actions/download-artifact` extracts a lone matching artifact straight into
+`dist/`, not `dist/<name>/` as it does for several, so `publish-github` (and
+`publish-pypi`, `publish-vscode` and the record) found no
+`dist/release--<package>--*/` and stopped: rab's own first release run of
+v2.4.5 did, and published nothing. The template's `release.yml` now follows each `release--*` download with
+a step that moves a lone artifact into a directory of the one selected
+package that builds (crates.io and npm publish from source), from the gate's
+selection: no new permissions. A repository installed from an earlier rab
+adds the same step to its own `release.yml`; one that always builds two or
+more artifacts is unaffected.
 
 ### v2.4.4
 

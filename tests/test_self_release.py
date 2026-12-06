@@ -128,3 +128,72 @@ class Notes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoneArtifact(unittest.TestCase):
+    """download-artifact extracts a lone matching artifact straight into
+    dist/, not dist/<name>/; every `release--*` download in rab's release.yml
+    and the template is followed by the step that gives it a directory the
+    publish actions find (v2.4.5's first run failed in publish-github
+    without it). It needs no permission beyond the job's own."""
+
+    STEP = "A lone artifact keeps its own directory"
+
+    def check(self, path):
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        seen = 0
+        for name, job in workflow["jobs"].items():
+            steps = job.get("steps", [])
+            for i, step in enumerate(steps):
+                if not str(step.get("uses", "")).startswith("actions/download-artifact@"):
+                    continue
+                if step.get("with", {}).get("pattern") != "release--*":
+                    continue
+                seen += 1
+                after = steps[i + 1] if i + 1 < len(steps) else {}
+                self.assertEqual(after.get("name"), self.STEP, f"{path.name}: {name}")
+                self.assertEqual(after.get("if"), step.get("if", "always()"), f"{path.name}: {name}")
+                self.assertIn("gate", job.get("needs", []), f"{path.name}: {name} reads the gate's selection")
+                # `record` runs after failures too; an unowned lone artifact
+                # must not stop it writing the record.
+                self.assertEqual(after.get("continue-on-error", False), name == "record", f"{path.name}: {name}")
+        self.assertGreater(seen, 0, path.name)
+
+    def test_rab_s_release_workflow(self):
+        self.check(KIT / ".github/workflows/release.yml")
+
+    def test_the_template(self):
+        self.check(KIT / "templates/release.yml")
+
+    def test_a_lone_artifact_moves_into_its_package_s_directory(self):
+        import tempfile
+        workflow = yaml.safe_load((KIT / "templates/release.yml").read_text(encoding="utf-8"))
+        script = next(s["run"] for job in workflow["jobs"].values() for s in job.get("steps", [])
+                      if s.get("name") == self.STEP)
+        rab = {"name": "rab", "registry": "github", "slug": "rab"}
+        crate = {"name": "c", "registry": "crates.io", "slug": "c"}
+        wheel = {"name": "w", "registry": "pypi", "slug": "w"}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+
+            def run(files, selection):
+                subprocess.run(["rm", "-rf", str(work / "dist")], check=True)
+                (work / "dist").mkdir()
+                for f in files:
+                    (work / "dist" / f).parent.mkdir(parents=True, exist_ok=True)
+                    (work / "dist" / f).write_text("x")
+                r = subprocess.run(["bash", "-e", "-c", script], cwd=work, capture_output=True, text=True,
+                                   env={"PATH": "/usr/bin:/bin", "SELECTION": json.dumps(selection)})
+                return r.returncode, sorted(str(p.relative_to(work)) for p in (work / "dist").rglob("*")
+                                            if p.is_file())
+
+            # A lone artifact goes to the one package that builds; crates do not.
+            self.assertEqual(run(["rab-1.tar.gz", "rab-1.tar.gz.sha256"], [crate, rab]),
+                             (0, ["dist/release--rab--lone/rab-1.tar.gz",
+                                  "dist/release--rab--lone/rab-1.tar.gz.sha256"]))
+            # Several artifacts already have their directories.
+            self.assertEqual(run(["release--rab--a/f", "release--w--b/g"], [rab, wheel]),
+                             (0, ["dist/release--rab--a/f", "dist/release--w--b/g"]))
+            # Loose files that no single package can own fail.
+            self.assertEqual(run(["f"], [rab, wheel])[0], 1)
+            self.assertEqual(run([], [rab]), (0, []))

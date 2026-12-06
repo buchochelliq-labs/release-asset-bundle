@@ -17,7 +17,7 @@ packages:
   - name: rab
     registry: github
     manifest: pyproject.toml          # its version equals VERSION in scripts/release.py (a test checks it)
-    version: "2.4.4"
+    version: "2.4.5"
     tag: "v{version}"
     # What the source tarball ships: every tracked file outside .github/
     # (.gitattributes keeps .github/ out of it). A test checks that every
