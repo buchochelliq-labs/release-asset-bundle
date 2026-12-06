@@ -2916,7 +2916,7 @@ class NoDockerInComposites(unittest.TestCase):
         self.assertIn("--require-hashes", install)
         self.assertIn("pypi-upload", next(s["run"] for s in steps if "pypi-upload" in s.get("run", "")))
         lock = (KIT / "publish-pypi" / "requirements.txt").read_text()
-        for pin in ["twine==7.0.0", "pypi-attestations==0.0.31", "sigstore==4.6.0"]:
+        for pin in ["twine==7.0.0", "pypi-attestations==0.0.32", "sigstore==4.6.0"]:
             self.assertIn(pin, lock)
         for line in lock.splitlines():
             if re.match(r"[a-z]", line):

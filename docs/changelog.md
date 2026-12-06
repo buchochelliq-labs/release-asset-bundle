@@ -49,6 +49,12 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
+### Unreleased
+
+**publish-pypi: pypi-attestations 0.0.31 → 0.0.32.** `publish-pypi/requirements.txt`
+is compiled again with `--exclude-newer 2026-11-24`; nothing else in it changes.
+Reinstall rab to pick it up.
+
 ### v2.4.5
 
 **Added: rab releases itself with rab.** rab's repository declares a `rab`
