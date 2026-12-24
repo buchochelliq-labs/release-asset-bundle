@@ -55,6 +55,11 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 is compiled again with `--exclude-newer 2026-11-24`; nothing else in it changes.
 Reinstall rab to pick it up.
 
+**publish-pypi: docutils 0.23 → 0.23.1**, which fixes two advisories: unescaped
+image alt text in its HTML writers and TeX injection in its LaTeX writer. twine
+brings docutils in through `readme-renderer`. Only it moves in
+`requirements.txt` (`--exclude-newer 2026-12-02`). Reinstall rab to pick it up.
+
 ### v2.4.5
 
 **Added: rab releases itself with rab.** rab's repository declares a `rab`
