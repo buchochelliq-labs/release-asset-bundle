@@ -49,16 +49,14 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
-### Unreleased
+### v2.4.6
 
-**publish-pypi: pypi-attestations 0.0.31 → 0.0.32.** `publish-pypi/requirements.txt`
-is compiled again with `--exclude-newer 2026-11-24`; nothing else in it changes.
-Reinstall rab to pick it up.
+**publish-pypi: pypi-attestations 0.0.31 → 0.0.32**, in `publish-pypi/requirements.txt`.
 
 **publish-pypi: docutils 0.23 → 0.23.1**, which fixes two advisories: unescaped
 image alt text in its HTML writers and TeX injection in its LaTeX writer. twine
-brings docutils in through `readme-renderer`. Only it moves in
-`requirements.txt` (`--exclude-newer 2026-12-02`). Reinstall rab to pick it up.
+brings docutils in through `readme-renderer`. Nothing else moves in
+`requirements.txt` (`--exclude-newer 2026-12-02`). Reinstall rab to pick both up.
 
 ### v2.4.5
 
