@@ -72,7 +72,8 @@ The tarball's own `test` in `rab.yml` unpacks it and checks that
    **Actions → start release → Run workflow** on `main`, with `dry_run` on
    (the default), shows the plan and tags nothing. With `dry_run` off it plans
    again, then waits for a reviewer of the `release` environment to approve;
-   it then tags that commit and waits for the run
+   it then tags that commit and waits for the run. If `main` or the tags moved
+   so that the plan is no longer the approved one, it stops and tags nothing
    ([one-time setup](#the-start-release-button)).
 
     Or on your own machine, from an up-to-date checkout of `main` (with `gh`

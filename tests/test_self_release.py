@@ -4,10 +4,12 @@ installed copy of the previous release that runs it."""
 
 import fnmatch
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -65,9 +67,38 @@ class StartRelease(unittest.TestCase):
         self.assertEqual({k: v for k, v in minted.items() if k.startswith("permission-")},
                          {"permission-contents": "write"})
 
+    def test_a_plan_that_changed_since_its_approval_tags_nothing(self):
+        # The step itself, against a stand-in for the installed release.py.
+        plan = self.plan["steps"][-1]["run"]
+        names = [step.get("name") for step in self.release["steps"]]
+        check = names.index("Check the plan is still the approved one")
+        self.assertEqual(names[check + 1:], ["Tag the release and wait for it"])
+        self.assertEqual(self.release["steps"][check]["env"]["APPROVED"], "${{ needs.plan.outputs.plan }}")
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            script = folder / ".github/rab/scripts/release.py"
+            script.parent.mkdir(parents=True)
+
+            def run(step, sha, **env):
+                script.write_text(f"print('Release 1.2.3 from {sha}')\nprint('Dry run: nothing was tagged.')\n",
+                                  encoding="utf-8")
+                return subprocess.run(["bash", "-eo", "pipefail", "-c", step], cwd=folder, capture_output=True, text=True,
+                                      env={**os.environ, "RUNNER_TEMP": str(folder), "RELEASE": "1.2.3",
+                                           "GITHUB_OUTPUT": str(folder / "output"),
+                                           "GITHUB_STEP_SUMMARY": str(folder / "summary"), **env})
+
+            self.assertEqual(run(plan, "a" * 40).returncode, 0)
+            output = dict(line.split("=", 1) for line in (folder / "output").read_text().splitlines())
+            self.assertEqual(output["due"], "true")
+            step = self.release["steps"][check]["run"]
+            self.assertEqual(run(step, "a" * 40, APPROVED=output["plan"]).returncode, 0)
+            moved = run(step, "b" * 40, APPROVED=output["plan"])
+            self.assertEqual(moved.returncode, 1)
+            self.assertIn("nothing was tagged", moved.stdout)
+
     def test_it_runs_the_installed_copy_never_the_version_being_released(self):
         runs = [step["run"] for job in (self.plan, self.release) for step in job["steps"] if "release.py" in step.get("run", "")]
-        self.assertEqual(len(runs), 2)
+        self.assertEqual(len(runs), 3)
         for run in runs:
             self.assertEqual(run.count("release.py"), run.count(".github/rab/scripts/release.py"))
 
