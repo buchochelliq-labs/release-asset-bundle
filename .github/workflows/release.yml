@@ -4,7 +4,8 @@
 # rab release: the version being released is only built and published, never
 # trusted to publish itself. See docs/releasing-rab.md.
 #
-# `python3 .github/rab/scripts/release.py tag` on main pushes the record tag
+# `python3 .github/rab/scripts/release.py tag` on main (Actions → start release
+# runs it, or a maintainer does) pushes the record tag
 # (vX.Y.Z, where the GitHub release goes) and the release tag
 # (release-X.Y.Z), which starts this run: it checks the tag once, runs CI once
 # on the tagged commit, builds the source tarball, and publishes the GitHub
