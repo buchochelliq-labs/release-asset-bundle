@@ -38,6 +38,52 @@ class Version(unittest.TestCase):
         self.assertEqual(release.check(release.files_on_disk(KIT)), [])
 
 
+class StartRelease(unittest.TestCase):
+    """start-release.yml: `release.py tag` from the Actions tab."""
+
+    def setUp(self):
+        self.text = (KIT / ".github/workflows/start-release.yml").read_text(encoding="utf-8")
+        self.workflow = yaml.safe_load(self.text)
+        self.plan, self.release = self.workflow["jobs"]["plan"], self.workflow["jobs"]["release"]
+
+    def test_only_the_button_on_main_starts_it_and_it_plans_by_default(self):
+        self.assertEqual(list(self.workflow[True]), ["workflow_dispatch"])
+        self.assertIs(self.workflow[True]["workflow_dispatch"]["inputs"]["dry_run"]["default"], True)
+        self.assertEqual(self.plan["if"], "github.ref == 'refs/heads/main'")
+
+    def test_the_plan_has_no_credential_and_tags_nothing(self):
+        self.assertEqual(self.plan["permissions"], {"contents": "read", "actions": "read"})
+        self.assertNotIn("environment", self.plan)
+        self.assertNotIn("secrets.", str(self.plan))
+        self.assertIn("args=(tag --dry-run)", self.plan["steps"][-1]["run"])
+
+    def test_a_release_needs_the_plan_and_the_environment(self):
+        self.assertEqual(self.release["needs"], "plan")
+        self.assertIn("!inputs.dry_run && needs.plan.outputs.due == 'true'", self.release["if"])
+        self.assertEqual(self.release["environment"], "release")
+        minted = self.release["steps"][0]["with"]
+        self.assertEqual({k: v for k, v in minted.items() if k.startswith("permission-")},
+                         {"permission-contents": "write"})
+
+    def test_it_runs_the_installed_copy_never_the_version_being_released(self):
+        runs = [step["run"] for job in (self.plan, self.release) for step in job["steps"] if "release.py" in step.get("run", "")]
+        self.assertEqual(len(runs), 2)
+        for run in runs:
+            self.assertEqual(run.count("release.py"), run.count(".github/rab/scripts/release.py"))
+
+    def test_the_installed_copy_still_ends_a_plan_with_the_line_it_looks_for(self):
+        # And so does the version being released, which is installed next.
+        for script in (".github/rab/scripts/release.py", "scripts/release.py"):
+            self.assertIn('print("Dry run: nothing was tagged.")', (KIT / script).read_text(encoding="utf-8"))
+        self.assertIn("grep -qx 'Dry run: nothing was tagged.'", self.plan["steps"][-1]["run"])
+
+    def test_it_does_not_wait_in_the_release_runs_own_queue(self):
+        # release.yml holds the group `release`: waiting for it from inside
+        # that group would keep it from ever starting.
+        run = yaml.safe_load((KIT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        self.assertNotEqual(self.workflow["concurrency"]["group"], run["concurrency"]["group"])
+
+
 class Tags(unittest.TestCase):
     def test_the_github_release_stays_on_vX_Y_Z(self):
         # Every rab release is a GitHub release on vX.Y.Z (release.py status

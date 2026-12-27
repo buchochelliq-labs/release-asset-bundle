@@ -68,8 +68,15 @@ The tarball's own `test` in `rab.yml` unpacks it and checks that
     The tests fail while `VERSION`, `pyproject.toml`, `rab.yml` and the
     changelog's newest section disagree. Merge it.
 
-2. **On `main`, tag it with the previous release's tagger.** From an
-   up-to-date checkout of `main` (with `gh` signed in, to follow the run):
+2. **On `main`, tag it with the previous release's tagger.** From GitHub:
+   **Actions → start release → Run workflow** on `main`, with `dry_run` on
+   (the default), shows the plan and tags nothing. With `dry_run` off it plans
+   again, then waits for a reviewer of the `release` environment to approve;
+   it then tags that commit and waits for the run
+   ([one-time setup](#the-start-release-button)).
+
+    Or on your own machine, from an up-to-date checkout of `main` (with `gh`
+    signed in, to follow the run):
 
     ```sh
     git switch main && git pull --ff-only
@@ -77,7 +84,7 @@ The tarball's own `test` in `rab.yml` unpacks it and checks that
     python3 .github/rab/scripts/release.py tag
     ```
 
-    The dry run should plan exactly:
+    Either way, the dry run should plan exactly:
 
     ```text
     Release X.Y.Z from <sha> (the local checkout (HEAD))
@@ -114,6 +121,22 @@ The tarball's own `test` in `rab.yml` unpacks it and checks that
     week (it needs "Allow GitHub Actions to create and approve pull requests").
     Review what `install` changed in `release.yml`: nothing, since it is not
     rewritten once it exists; a template change worth taking is copied by hand.
+
+### The start release button
+
+`.github/workflows/start-release.yml` runs the installed copy's `release.py
+tag`. It needs, once:
+
+- **a GitHub App** owned by the organization and installed on this repository,
+  with **Contents: read and write** and no webhook. A tag pushed with a
+  workflow's own token starts no workflow, so the App pushes them. One App can
+  serve every repository that has the button;
+- **a `release` environment** limited to `main`, with a **required reviewer**
+  (without one, `dry_run` off releases with no approval), holding the App's
+  `RELEASE_APP_CLIENT_ID` and `RELEASE_APP_PRIVATE_KEY` as secrets.
+
+The plan needs neither. Running the button again finishes a release that
+stopped, as `tag` does.
 
 The installed copy is never newer than `VERSION` (a test checks it): between
 steps 3 and 4 it is the release before, after step 4 the same one.
