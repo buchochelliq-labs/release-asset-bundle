@@ -49,7 +49,7 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
-### Unreleased
+### v2.4.7
 
 **Fixed: a registry whose reply stops halfway is asked again.** The checks
 that a version is on its registry (`plan`, `tag`, the preflight and `verify`)
