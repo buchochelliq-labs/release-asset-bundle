@@ -49,6 +49,14 @@ release is out ([Updating rab](getting-started.md#updating-rab)). From release-k
 
 ## Changelog
 
+### Unreleased
+
+**Fixed: a registry whose reply stops halfway is asked again.** The checks
+that a version is on its registry (`plan`, `tag`, the preflight and `verify`)
+tried again when no connection was made, but a reply that timed out ended them
+with a traceback. Both are now asked four times in all. A site check that a
+host stops answering halfway is tried again too.
+
 ### v2.4.6
 
 **publish-pypi: pypi-attestations 0.0.31 → 0.0.32**, in `publish-pypi/requirements.txt`.

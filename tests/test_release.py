@@ -1,6 +1,7 @@
 """release.py: rab.yml checks, artifacts, tagging and the CI gate, on real git
 repositories in temporary directories. Registries and runs are faked."""
 
+from http.client import IncompleteRead
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 import unittest.mock
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import release  # noqa: E402
@@ -2856,6 +2858,48 @@ class PypiUpload(unittest.TestCase):
         error = HTTPError("https://pypi.org/_/oidc/mint-token", 422, "Unprocessable", {}, io.BytesIO(b'{"errors": []}'))
         with unittest.mock.patch.object(release, "urlopen", side_effect=error):
             self.assertEqual(release.http_answer("https://pypi.org/_/oidc/mint-token"), (422, b'{"errors": []}'))
+
+
+class RepliesThatStopHalfway(unittest.TestCase):
+    """urllib wraps only a failed connection in URLError: a reply that times
+    out raises TimeoutError, and one cut short http.client.IncompleteRead."""
+
+    @staticmethod
+    def reply(body):
+        """What urlopen gives: a status and a body, or an error as it is read."""
+        response = mock.MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.read.side_effect = [body]
+        return response
+
+    def ask(self, *answers):
+        with mock.patch.object(release, "urlopen", side_effect=answers) as opened, \
+                mock.patch.object(release.time, "sleep") as slept:
+            try:
+                return release.http_status("https://crates.io/api/v1/crates/a/1.0.0"), opened.call_count
+            finally:
+                self.waits = [call.args[0] for call in slept.call_args_list]
+
+    def test_the_registry_is_asked_again(self):
+        slow = TimeoutError("The read operation timed out")
+        for stopped in (slow, self.reply(slow), self.reply(IncompleteRead(b"{")), ConnectionResetError()):
+            with self.subTest(repr(stopped)):
+                self.assertEqual(self.ask(stopped, self.reply(b"{}")), ((200, b"{}"), 2))
+                self.assertEqual(self.waits, [1])
+
+    def test_one_that_never_answers_is_a_plain_error(self):
+        with self.assertRaisesRegex(RuntimeError, "crates/a/1.0.0: the registry did not answer; try again"):
+            self.ask(*[TimeoutError("The read operation timed out")] * 4)
+
+    def test_a_refusal_is_not_asked_again(self):
+        refused = HTTPError("https://crates.io", 403, "Forbidden", {}, io.BytesIO(b""))
+        with self.assertRaises(HTTPError):
+            self.ask(refused, self.reply(b"{}"))
+        self.assertEqual(self.waits, [])
+
+    def test_a_site_that_stops_halfway_is_no_answer(self):
+        with mock.patch.object(release, "urlopen", side_effect=TimeoutError("The read operation timed out")):
+            self.assertEqual(release.site_fetch("https://example.com/"), (0, b"The read operation timed out", {}))
 
 
 class NoDockerInComposites(unittest.TestCase):
